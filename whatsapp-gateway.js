@@ -116,7 +116,16 @@ class WhatsAppGateway {
     this._lastLogoutAt = 0;
     this.createdAt = Date.now();
     this.lastAccessedAt = Date.now();
-    this.config = { pinHash: null, createdAt: Date.now() };
+    this.config = {
+      pinHash: null,
+      createdAt: Date.now(),
+      waAgent: null
+    };
+    this._agentReplyInFlight = new Map();
+    this._agentRepliedMsgIds = new Map();
+    this._agentCooldownByJid = new Map();
+    this._agentActivityLog = [];
+    this._agentMessageHandler = null;
 
     this.status = {
       connected: false,
@@ -2441,6 +2450,14 @@ class WhatsAppGateway {
             message: messageItem,
             contact
           });
+
+          // Evaluasi pemicu WhatsApp AI Agent (hanya DM ter-whitelist, anti-grup & anti-loop)
+          this._handleIncomingAgentCandidate(
+            jid,
+            messageItem,
+            contact,
+            typeof type !== 'undefined' ? type : 'unknown'
+          );
         }
 
         if (hasNew) {
@@ -2973,6 +2990,329 @@ class WhatsAppGateway {
       if (tsA > 0 || tsB > 0) return tsB - tsA;
       return (a.name || '').localeCompare(b.name || '');
     });
+  }
+
+  normalizeWaTargetJid(raw, options = {}) {
+    const allowGroup = Boolean(options && options.allowGroup);
+    if (raw === null || raw === undefined) return '';
+    const trimmed = String(raw).trim();
+    if (!trimmed) return '';
+    const lower = trimmed.toLowerCase();
+    if (lower === 'status@broadcast' || lower.endsWith('@broadcast') || lower.endsWith('@newsletter') || lower.endsWith('@lid')) {
+      return '';
+    }
+    if (lower.endsWith('@g.us')) {
+      return allowGroup ? lower : '';
+    }
+    let userPart = trimmed.split('@')[0].split(':')[0];
+    let digits = userPart.replace(/[^0-9]/g, '');
+    if (digits.startsWith('0') && digits.length >= 8) {
+      digits = '62' + digits.slice(1);
+    }
+    if (digits.length < 6 || digits.length > 16) return '';
+    return `${digits}@s.whatsapp.net`;
+  }
+
+  normalizeAgentConfig(rawCfg = {}, currentCfg = null) {
+    const base = (currentCfg && typeof currentCfg === 'object') ? currentCfg : {};
+    const src = (rawCfg && typeof rawCfg === 'object') ? rawCfg : {};
+    const merged = {
+      enabled: src.enabled !== undefined ? Boolean(src.enabled) : Boolean(base.enabled),
+      agentName: String(src.agentName !== undefined ? src.agentName : (base.agentName || 'Asisten WA')).trim().slice(0, 80) || 'Asisten WA',
+      systemPrompt: String(
+        src.systemPrompt !== undefined
+          ? src.systemPrompt
+          : (base.systemPrompt || 'Kamu adalah asisten WhatsApp yang ramah, singkat, jujur, dan membantu. Jawab pertanyaan pengirim secara langsung dalam bahasa yang mereka gunakan tanpa bertele-tele.')
+      ).trim().slice(0, 6000),
+      model: String(src.model !== undefined ? src.model : (base.model || '')).trim().slice(0, 140),
+      provider: ['auto', 'openrouter', 'ollama'].includes(String(src.provider || base.provider || 'auto').toLowerCase())
+        ? String(src.provider || base.provider || 'auto').toLowerCase()
+        : 'auto',
+      // Perlindungan ketat anti-grup: chat grup (@g.us) selalu diblokir dari auto-reply otomatis
+      allowGroups: false,
+      cooldownMs: Math.max(0, Math.min(300000, Number(src.cooldownMs !== undefined ? src.cooldownMs : (base.cooldownMs ?? 3000)) || 3000)),
+      replyDelayMs: Math.max(0, Math.min(10000, Number(src.replyDelayMs !== undefined ? src.replyDelayMs : (base.replyDelayMs ?? 1200)) || 0)),
+      maxContextMessages: Math.max(1, Math.min(30, Number(src.maxContextMessages !== undefined ? src.maxContextMessages : (base.maxContextMessages ?? 10)) || 10)),
+      markAsReadOnReply: src.markAsReadOnReply !== undefined ? Boolean(src.markAsReadOnReply) : (base.markAsReadOnReply !== false),
+      tagPrefix: String(src.tagPrefix !== undefined ? src.tagPrefix : (base.tagPrefix || '')).slice(0, 24),
+      allowedJids: [],
+      updatedAt: Number(src.updatedAt || base.updatedAt || Date.now())
+    };
+
+    const rawAllowed = Array.isArray(src.allowedJids)
+      ? src.allowedJids
+      : (Array.isArray(base.allowedJids) ? base.allowedJids : []);
+    const unique = new Set();
+    for (const entry of rawAllowed) {
+      const norm = this.normalizeWaTargetJid(entry, { allowGroup: merged.allowGroups });
+      if (norm) unique.add(norm);
+    }
+    merged.allowedJids = Array.from(unique);
+    return merged;
+  }
+
+  getAgentConfig(options = {}) {
+    const raw = (this.config && this.config.waAgent && typeof this.config.waAgent === 'object')
+      ? this.config.waAgent
+      : {};
+    const cfg = this.normalizeAgentConfig(raw, {});
+    const secrets = (this.config && this.config.waAgentSecrets && typeof this.config.waAgentSecrets === 'object')
+      ? this.config.waAgentSecrets
+      : {};
+    const hasOpenRouterKey = Boolean(String(secrets.openRouterKey || '').trim());
+    const hasOllamaApiKey = Boolean(String(secrets.ollamaApiKey || '').trim());
+    const result = {
+      ...cfg,
+      hasOpenRouterKey,
+      hasOllamaApiKey,
+      recentActivity: Array.isArray(this._agentActivityLog) ? this._agentActivityLog.slice(0, 30) : []
+    };
+    if (options && options.includeSecrets) {
+      result.secrets = {
+        openRouterKey: String(secrets.openRouterKey || '').trim(),
+        ollamaApiKey: String(secrets.ollamaApiKey || '').trim()
+      };
+    }
+    return result;
+  }
+
+  setAgentConfig(patch = {}) {
+    if (!this.config || typeof this.config !== 'object') {
+      this.config = { pinHash: null, createdAt: Date.now() };
+    }
+    const prev = this.getAgentConfig({ includeSecrets: true });
+    const nextPatch = (patch && typeof patch === 'object') ? { ...patch, updatedAt: Date.now() } : { updatedAt: Date.now() };
+    const next = this.normalizeAgentConfig(nextPatch, prev);
+    this.config.waAgent = next;
+
+    const prevSecrets = prev.secrets || {};
+    const nextSecrets = {
+      openRouterKey: prevSecrets.openRouterKey || '',
+      ollamaApiKey: prevSecrets.ollamaApiKey || ''
+    };
+    if (nextPatch.clearSecrets) {
+      nextSecrets.openRouterKey = '';
+      nextSecrets.ollamaApiKey = '';
+    } else {
+      if (typeof nextPatch.openRouterKey === 'string' && nextPatch.openRouterKey.trim()) {
+        nextSecrets.openRouterKey = nextPatch.openRouterKey.trim();
+      }
+      if (typeof nextPatch.ollamaApiKey === 'string' && nextPatch.ollamaApiKey.trim()) {
+        nextSecrets.ollamaApiKey = nextPatch.ollamaApiKey.trim();
+      }
+    }
+    this.config.waAgentSecrets = nextSecrets;
+
+    if (typeof this.saveConfig === 'function') {
+      try { this.saveConfig(); } catch (_) {}
+    }
+
+    const publicConfig = this.getAgentConfig({ includeSecrets: false });
+    this.broadcast('agent_config', publicConfig);
+    return publicConfig;
+  }
+
+  setAgentMessageHandler(handlerFn, options = {}) {
+    const fn = typeof handlerFn === 'function' ? handlerFn : null;
+    this._agentMessageHandler = fn;
+    if (!options || options.global !== false) {
+      WhatsAppGateway._defaultAgentMessageHandler = fn;
+    }
+  }
+
+  recordAgentActivity(entry = {}) {
+    if (!Array.isArray(this._agentActivityLog)) this._agentActivityLog = [];
+    const normalized = {
+      id: `ag_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      timestamp: Date.now(),
+      status: String(entry.status || 'info'),
+      jid: String(entry.jid || ''),
+      name: String(entry.name || ''),
+      reason: String(entry.reason || ''),
+      incomingText: String(entry.incomingText || '').slice(0, 220),
+      replyText: String(entry.replyText || '').slice(0, 300),
+      model: String(entry.model || '')
+    };
+    this._agentActivityLog.unshift(normalized);
+    if (this._agentActivityLog.length > 40) {
+      this._agentActivityLog.length = 40;
+    }
+    this.broadcast('agent_activity', normalized);
+    return normalized;
+  }
+
+  _toTimestampMs(val) {
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      return val > 0 && val < 1e12 ? val * 1000 : val;
+    }
+    if (val) {
+      const n = Number(val);
+      if (Number.isFinite(n) && n > 0) return n < 1e12 ? n * 1000 : n;
+      const parsed = Date.parse(String(val));
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+    return 0;
+  }
+
+  isAgentAllowedTarget(jid, contact = null) {
+    const cfg = this.getAgentConfig();
+    if (!cfg.enabled) return { allowed: false, reason: 'agent_disabled', normalizedJid: '', isGroup: false };
+    const rawJid = String(jid || '').trim();
+    const lowerJid = rawJid.toLowerCase();
+    if (!rawJid || lowerJid === 'status@broadcast' || lowerJid.endsWith('@broadcast') || lowerJid.endsWith('@newsletter')) {
+      return { allowed: false, reason: 'unsupported_jid', normalizedJid: '', isGroup: false };
+    }
+    const isGroup = lowerJid.endsWith('@g.us');
+    if (isGroup && !cfg.allowGroups) {
+      return { allowed: false, reason: 'group_blocked_safety', normalizedJid: lowerJid, isGroup: true };
+    }
+    let normalizedJid = this.normalizeWaTargetJid(rawJid, { allowGroup: cfg.allowGroups });
+    if (!normalizedJid && lowerJid.endsWith('@lid')) {
+      const lidPhone = (contact && contact.phone) || (this.contacts && this.contacts.get(rawJid)?.phone) || '';
+      if (lidPhone) {
+        normalizedJid = this.normalizeWaTargetJid(lidPhone, { allowGroup: false });
+      }
+    }
+    if (!normalizedJid) {
+      return { allowed: false, reason: 'unsupported_jid', normalizedJid: '', isGroup };
+    }
+    const allowedSet = new Set(cfg.allowedJids || []);
+    if (!allowedSet.has(normalizedJid)) {
+      return { allowed: false, reason: 'not_in_whitelist', normalizedJid, isGroup };
+    }
+    return { allowed: true, reason: 'ok', normalizedJid, isGroup };
+  }
+
+  evaluateAgentTargetSafety(jid, messageItem = {}, upsertType = 'notify', contact = null) {
+    const targetCheck = this.isAgentAllowedTarget(jid, contact);
+    if (!targetCheck.allowed) return targetCheck;
+
+    const msg = (messageItem && typeof messageItem === 'object') ? messageItem : {};
+    if (msg.fromMe) return { ...targetCheck, allowed: false, reason: 'from_me' };
+    if (msg.isAgentReply) return { ...targetCheck, allowed: false, reason: 'agent_echo' };
+    if (msg.deleted || msg.isDeleted) return { ...targetCheck, allowed: false, reason: 'deleted_message' };
+    if (upsertType && upsertType !== 'notify') return { ...targetCheck, allowed: false, reason: 'not_live_notify' };
+
+    const msgTs = this._toTimestampMs(msg.timestamp);
+    if (msgTs > 0 && (Date.now() - msgTs) > 120000) {
+      return { ...targetCheck, allowed: false, reason: 'stale_message' };
+    }
+
+    const msgId = String(msg.id || '').trim();
+    if (!msgId) return { ...targetCheck, allowed: false, reason: 'missing_msg_id' };
+    if (this._agentRepliedMsgIds && this._agentRepliedMsgIds.has(msgId)) {
+      return { ...targetCheck, allowed: false, reason: 'duplicate_msg_id' };
+    }
+
+    const rawText = String(msg.text || msg.caption || '').trim();
+    if (
+      !rawText ||
+      /^\[(?:Stiker|Sticker|Pesan dihapus|Deleted message|Pesan tidak dapat ditampilkan|Reaksi\b|Reaction\b|Audio|Video|Foto|Photo|Dokumen:[^\]]*)\]$/i.test(rawText)
+    ) {
+      return { ...targetCheck, allowed: false, reason: 'non_text_or_system_message' };
+    }
+
+    const cfg = this.getAgentConfig();
+    const lastReplyAt = (this._agentCooldownByJid && this._agentCooldownByJid.get(targetCheck.normalizedJid)) || 0;
+    if (cfg.cooldownMs > 0 && lastReplyAt > 0 && (Date.now() - lastReplyAt) < cfg.cooldownMs) {
+      return { ...targetCheck, allowed: false, reason: 'cooldown_active' };
+    }
+
+    return { ...targetCheck, allowed: true, reason: 'ok', text: rawText, msgId };
+  }
+
+  _handleIncomingAgentCandidate(jid, messageItem, contact = null, upsertType = 'notify') {
+    const handler = this._agentMessageHandler || WhatsAppGateway._defaultAgentMessageHandler;
+    if (typeof handler !== 'function') return;
+
+    const evalRes = this.evaluateAgentTargetSafety(jid, messageItem, upsertType, contact);
+    const contactName = String((contact && (contact.name || contact.notify || contact.phone)) || jid || '').trim();
+
+    if (!evalRes.allowed) {
+      if (
+        (evalRes.reason === 'group_blocked_safety' || evalRes.reason === 'not_in_whitelist') &&
+        messageItem && !messageItem.fromMe && !messageItem.deleted && upsertType === 'notify'
+      ) {
+        const recentSame = Array.isArray(this._agentActivityLog) && this._agentActivityLog[0];
+        if (!recentSame || recentSame.jid !== String(jid || '') || recentSame.reason !== evalRes.reason || (Date.now() - recentSame.timestamp) > 15000) {
+          this.recordAgentActivity({
+            status: 'skipped',
+            jid: String(evalRes.normalizedJid || jid || ''),
+            name: contactName,
+            reason: evalRes.reason,
+            incomingText: String((messageItem && messageItem.text) || '').slice(0, 120)
+          });
+        }
+      }
+      return;
+    }
+
+    if (!this._agentReplyInFlight) this._agentReplyInFlight = new Map();
+    if (!this._agentRepliedMsgIds) this._agentRepliedMsgIds = new Map();
+    if (!this._agentCooldownByJid) this._agentCooldownByJid = new Map();
+
+    const targetJid = evalRes.normalizedJid;
+    if (this._agentReplyInFlight.get(targetJid)) {
+      this.recordAgentActivity({
+        status: 'skipped',
+        jid: targetJid,
+        name: contactName,
+        reason: 'reply_in_flight',
+        incomingText: evalRes.text
+      });
+      return;
+    }
+
+    this._agentRepliedMsgIds.set(evalRes.msgId, Date.now());
+    if (this._agentRepliedMsgIds.size > 500) {
+      const oldestKey = this._agentRepliedMsgIds.keys().next().value;
+      if (oldestKey) this._agentRepliedMsgIds.delete(oldestKey);
+    }
+    this._agentReplyInFlight.set(targetJid, true);
+
+    (async () => {
+      let shouldApplyCooldown = false;
+      try {
+        const cfg = this.getAgentConfig();
+        const delayMs = Number(cfg.replyDelayMs || 0);
+        if (delayMs > 0) {
+          await new Promise((r) => setTimeout(r, delayMs));
+        }
+        const recheck = this.isAgentAllowedTarget(targetJid, contact);
+        if (!recheck.allowed) {
+          this.recordAgentActivity({
+            status: 'skipped',
+            jid: targetJid,
+            name: contactName,
+            reason: recheck.reason,
+            incomingText: evalRes.text
+          });
+          return;
+        }
+        shouldApplyCooldown = true;
+        await handler(this, {
+          jid: targetJid,
+          rawJid: String(jid || targetJid),
+          message: { ...messageItem, text: evalRes.text },
+          contact
+        });
+      } catch (agentErr) {
+        shouldApplyCooldown = true;
+        console.warn('[WA-Agent] Gagal memproses pesan masuk:', agentErr.message);
+        this.recordAgentActivity({
+          status: 'error',
+          jid: targetJid,
+          name: contactName,
+          reason: agentErr.message || 'agent_error',
+          incomingText: evalRes.text
+        });
+      } finally {
+        this._agentReplyInFlight.delete(targetJid);
+        if (shouldApplyCooldown) {
+          this._agentCooldownByJid.set(targetJid, Date.now());
+        }
+      }
+    })();
   }
 
   matchesJidKey(key, targetJid, numOnly) {

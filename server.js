@@ -22,6 +22,7 @@ const { createImageGroundingService } = require('./image-grounding');
 const edgeTtsNative = require('./edge-tts-native');
 const z21SessionSandbox = require('./src/z21/session-sandbox');
 const z21ProjectDevTools = require('./src/z21/project-dev-tools');
+const z21ClaudeCodeRunner = require('./src/z21/claude-code-runner');
 
 // Loader .env minimal diposisikan paling awal sebelum modul lain (whatsapp-gateway, WORKSPACE_ROOT, tunnel sync) membaca process.env
 try {
@@ -84,6 +85,221 @@ try {
   console.warn('[Server] WhatsApp Gateway tidak aktif:', waErr.message);
 }
 
+// =========================================================================
+// WHATSAPP AI AGENT ENGINE (Strict Whitelist, Anti-Group & 24/7 Auto-Reply)
+// =========================================================================
+async function generateWhatsAppAgentReply(gateway, options = {}) {
+  const {
+    jid = '',
+    rawJid = '',
+    message = {},
+    contact = null,
+    dryRun = false,
+    overrideConfig = null,
+    transientSecrets = null
+  } = options || {};
+
+  if (!gateway || typeof gateway.getAgentConfig !== 'function') {
+    throw new Error('WhatsApp Gateway Agent belum siap.');
+  }
+
+  const storedCfg = gateway.getAgentConfig({ includeSecrets: true });
+  const cfg = overrideConfig
+    ? gateway.normalizeAgentConfig(overrideConfig, storedCfg)
+    : storedCfg;
+
+  const incomingText = String(message.text || message.caption || '').trim();
+  if (!incomingText) {
+    throw new Error('Teks pesan kosong.');
+  }
+
+  const targetJid = rawJid || jid;
+  const contactLabel = String(
+    (contact && (contact.name || contact.notify || contact.phone)) ||
+    String(jid || rawJid).split('@')[0] ||
+    'Kontak WhatsApp'
+  ).trim();
+
+  // Ambil riwayat chat terakhir tanpa menandai pesan terbaca sebelum balasan berhasil dikirim
+  let recentMsgs = [];
+  if (typeof gateway.getMessages === 'function' && targetJid) {
+    try {
+      const list = gateway.getMessages(targetJid, { markAsRead: false }) || [];
+      recentMsgs = Array.isArray(list) ? list : [];
+    } catch (_) {
+      recentMsgs = [];
+    }
+  }
+
+  const maxHistory = Math.max(1, Math.min(30, Number(cfg.maxContextMessages || 10)));
+  const incomingId = String(message.id || '').trim();
+  const filteredHist = recentMsgs
+    .filter((m) => m && !m.deleted && !m.isDeleted && String(m.text || '').trim())
+    .filter((m) => !(incomingId && String(m.id || '') === incomingId))
+    .slice(-(maxHistory - 1));
+
+  // Jika dryRun dengan teks sama seperti pesan terakhir di riwayat, hindari duplikasi tail
+  if (dryRun && filteredHist.length > 0) {
+    const tail = filteredHist[filteredHist.length - 1];
+    if (!tail.fromMe && String(tail.text || '').trim() === incomingText) {
+      filteredHist.pop();
+    }
+  }
+
+  const llmMessages = [];
+  for (const hm of filteredHist) {
+    const role = hm.fromMe ? 'assistant' : 'user';
+    const content = String(hm.text || '').trim().slice(0, 1500);
+    if (!content) continue;
+    if (llmMessages.length > 0 && llmMessages[llmMessages.length - 1].role === role) {
+      llmMessages[llmMessages.length - 1].content += `\n${content}`;
+    } else {
+      llmMessages.push({ role, content });
+    }
+  }
+  if (llmMessages.length > 0 && llmMessages[llmMessages.length - 1].role === 'user') {
+    llmMessages[llmMessages.length - 1].content += `\n${incomingText}`;
+  } else {
+    llmMessages.push({ role: 'user', content: incomingText });
+  }
+
+  const sysPrompt = [
+    `Anda adalah Agen AI WhatsApp bernama "${cfg.agentName || 'Asisten WA'}".`,
+    '',
+    'Instruksi & Peran Kustom dari Pemilik Akun:',
+    cfg.systemPrompt || 'Jawab pesan secara ramah, singkat, jujur, dan membantu.',
+    '',
+    'Aturan Ketat Balasan WhatsApp:',
+    `- Lawan bicara di chat pribadi (DM) ini: ${contactLabel} (${jid || targetJid}).`,
+    '- Jawab langsung isi chat dalam bahasa yang digunakan pengirim secara natural, sopan, dan ringkas.',
+    '- JANGAN pernah menyertakan blok <think>, penalaran internal, tag sistem, atau penjelasan teknis internal.',
+    '- Jangan mengarang fakta jika Anda tidak tahu; tanyakan dengan sopan jika perlu klarifikasi.',
+    '- Batasi panjang jawaban agar nyaman dibaca di chat WhatsApp.'
+  ].join('\n');
+
+  const storedSecrets = (storedCfg && storedCfg.secrets) || {};
+  const openRouterKey = String((transientSecrets && transientSecrets.openRouterKey) || storedSecrets.openRouterKey || process.env.OPENROUTER_API_KEY || '').trim();
+  const ollamaApiKey = String((transientSecrets && transientSecrets.ollamaApiKey) || storedSecrets.ollamaApiKey || process.env.OLLAMA_API_KEY || '').trim();
+
+  const chosenModel = String(cfg.model || '').trim() || undefined;
+  let chosenProvider = (cfg.provider && cfg.provider !== 'auto') ? cfg.provider : undefined;
+  if (chosenModel) {
+    chosenProvider = chosenModel.includes('/') ? 'openrouter' : 'ollama';
+  }
+
+  const rawReply = await callLLMBackend({
+    system: sysPrompt,
+    messages: llmMessages,
+    model: chosenModel,
+    provider: chosenProvider,
+    openRouterKey,
+    ollamaApiKey,
+    allowFallbacks: true,
+    skipEnrichment: true
+  });
+
+  let cleanReply = String(rawReply || '');
+  if (typeof textSafety?.stripReasoningText === 'function') {
+    cleanReply = textSafety.stripReasoningText(cleanReply);
+  }
+  cleanReply = cleanReply
+    .replace(/<(?:think|thought|thinking|reasoning)\b[^>]*>[\s\S]*?(?:<\/(?:think|thought|thinking|reasoning)\s*>|$)/gi, '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  if (!cleanReply) {
+    throw new Error('Model AI mengembalikan respons kosong.');
+  }
+  if (cleanReply.length > 3500) {
+    cleanReply = `${cleanReply.slice(0, 3490).trimEnd()}…`;
+  }
+  const tagPrefix = String(cfg.tagPrefix || '');
+  if (tagPrefix && !cleanReply.startsWith(tagPrefix)) {
+    cleanReply = `${tagPrefix}${cleanReply}`.trim();
+  }
+
+  return {
+    replyText: cleanReply,
+    modelUsed: chosenModel || 'auto',
+    contactLabel,
+    dryRun: Boolean(dryRun)
+  };
+}
+
+async function handleIncomingWhatsAppAgentMessage(gateway, payload = {}) {
+  const { jid, rawJid, message, contact } = payload || {};
+  if (!gateway || !jid || !message) return;
+
+  const contactLabel = String(
+    (contact && (contact.name || contact.notify || contact.phone)) ||
+    String(jid).split('@')[0] ||
+    ''
+  ).trim();
+
+  const preCheck = gateway.isAgentAllowedTarget(rawJid || jid, contact);
+  if (!preCheck.allowed) {
+    gateway.recordAgentActivity({
+      status: 'skipped',
+      jid,
+      name: contactLabel,
+      reason: preCheck.reason,
+      incomingText: String(message.text || '')
+    });
+    return;
+  }
+
+  const result = await generateWhatsAppAgentReply(gateway, {
+    jid: preCheck.normalizedJid,
+    rawJid: rawJid || jid,
+    message,
+    contact,
+    dryRun: false
+  });
+
+  // Verifikasi ulang whitelist & toggle tepat sebelum mengirim balasan nyata (anti-race)
+  const postCheck = gateway.isAgentAllowedTarget(preCheck.normalizedJid, contact);
+  if (!postCheck.allowed) {
+    gateway.recordAgentActivity({
+      status: 'skipped',
+      jid: preCheck.normalizedJid,
+      name: contactLabel,
+      reason: `aborted_${postCheck.reason}`,
+      incomingText: String(message.text || '')
+    });
+    return;
+  }
+
+  const cfg = gateway.getAgentConfig();
+  if (cfg.markAsReadOnReply && typeof gateway.getMessages === 'function') {
+    try { gateway.getMessages(rawJid || preCheck.normalizedJid, { markAsRead: true }); } catch (_) {}
+  }
+
+  const sentItem = await gateway.sendMessage(preCheck.normalizedJid, result.replyText, {
+    isAgentReply: true
+  });
+  if (sentItem && sentItem.id && gateway._agentRepliedMsgIds) {
+    gateway._agentRepliedMsgIds.set(String(sentItem.id), Date.now());
+  }
+
+  gateway.recordAgentActivity({
+    status: 'replied',
+    jid: preCheck.normalizedJid,
+    name: contactLabel,
+    reason: 'sent',
+    incomingText: String(message.text || ''),
+    replyText: result.replyText,
+    model: result.modelUsed
+  });
+}
+
+if (waGateway && typeof waGateway.setAgentMessageHandler === 'function') {
+  waGateway.setAgentMessageHandler(handleIncomingWhatsAppAgentMessage);
+}
+if (waGatewayManager && waGatewayManager.masterGateway && typeof waGatewayManager.masterGateway.setAgentMessageHandler === 'function') {
+  waGatewayManager.masterGateway.setAgentMessageHandler(handleIncomingWhatsAppAgentMessage);
+}
+
 // Session store untuk persistent PTY sessions (ConPTY / PseudoConsole)
 const activeTerminalSessions = new Map();
 // Status Auto Enter terisolasi per-jendela/sessionId (tidak pernah bocor ke tab atau panel lain)
@@ -94,6 +310,7 @@ const WORKSPACE_ROOT = (process.env.ZOZ_WORKSPACE_ROOT && fs.existsSync(process.
 const USER_HOME = process.env.USERPROFILE || os.homedir() || WORKSPACE_ROOT;
 const DEFAULT_TERMINAL_CWD = (!Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME) && fs.existsSync(USER_HOME)) ? USER_HOME : WORKSPACE_ROOT;
 const SNAPSHOTS_DIR = path.join(WORKSPACE_ROOT, '.zoz-snapshots');
+const userSelectedZ21WorkDirs = new Set();
 // Serialized per-file mutex queue di level modul agar penulisan/patching paralel antar sub-agen Z21 tidak pernah saling menimpa
 const __workspaceFileLocks = new Map();
 function withWorkspaceFileLock(fullPath, fn) {
@@ -4279,6 +4496,9 @@ function isInternalSystemPayload(text) {
          trimmed.startsWith('[KONTEKS KOMUNIKASI LOKAL') ||
          trimmed.startsWith('[HASIL RAG DINAMIS') ||
          trimmed.startsWith('[DIREKTIF PERSONA ') ||
+         trimmed.startsWith('[REPEAT-TOOL-GUARD') ||
+         trimmed.startsWith('[Z21 DELIVERABLES & STATE LEDGER]') ||
+         trimmed.startsWith('[Z21 SURFACE PRUNED') ||
          trimmed.startsWith('BATASAN DOMAIN KLAIM:') ||
          trimmed.startsWith('BATASAN INTEGRITAS EKSEKUSI LOKAL Z21') ||
          trimmed.startsWith('BATASAN ANALISIS KOMUNIKASI');
@@ -4514,6 +4734,7 @@ function applyServerSideDecisionCalibration(body, provider = 'ollama', authentic
   if (!calib || (!calib.isDiscreteChoice && !calib.isAnalyticalQuery && !calib.isConceptualTaxonomy)) return;
 
   // 1. Kalibrasi suhu Boltzmann & parameter router
+  const safeCalibTemp = Math.max(0.15, Number(calib.temperature) || 0.18);
   if (provider === 'openrouter') {
     if (body.provider && typeof body.provider === 'object' && body.provider.sort === 'latency') {
       delete body.provider.sort;
@@ -4521,14 +4742,14 @@ function applyServerSideDecisionCalibration(body, provider = 'ollama', authentic
     const modelStr = String(body.model || '').toLowerCase();
     const isReasoningModel = Boolean(/\/o[1-9]|\b(r1|reasoning|deepseek-r)\b/i.test(modelStr) || modelStr.includes('reasoning') || modelStr.includes('-r1'));
     if (!isReasoningModel) {
-      if (body.temperature === undefined || (typeof body.temperature === 'number' && body.temperature <= 0.08)) {
-        body.temperature = calib.temperature;
+      if (body.temperature === undefined || (typeof body.temperature === 'number' && body.temperature <= 0.14)) {
+        body.temperature = safeCalibTemp;
       }
     }
   } else {
     body.options = (body.options && typeof body.options === 'object') ? body.options : {};
-    if (body.options.temperature === undefined || (typeof body.options.temperature === 'number' && body.options.temperature <= 0.08)) {
-      body.options.temperature = calib.temperature;
+    if (body.options.temperature === undefined || (typeof body.options.temperature === 'number' && body.options.temperature <= 0.14)) {
+      body.options.temperature = safeCalibTemp;
     }
     if (!body.options.num_ctx) body.options.num_ctx = 16384;
     // Aktifkan native latent reasoning pada Ollama (auto-retry di dispatchOllamaUpstream jika model lokal lama tidak mendukung)
@@ -4540,11 +4761,11 @@ function applyServerSideDecisionCalibration(body, provider = 'ollama', authentic
   // 2. Proyeksi Ruang Keadaan Revisi / Operator Anaphora Post-Hoc Matematis (P(H_falsified) = 0, Delta_pos = 0)
   //    JANGAN PERNAH menghapus riwayat percakapan (body.messages tetap utuh).
   if ((calib.isQuizRevision || calib.isPostHocProjection) && calib.reconstructedUserPrompt) {
-    if (typeof lastUser.content === 'string' && !lastUser.content.includes('[PROYEKSI RUANG KEADAAN REVISI') && !lastUser.content.includes('[PROYEKSI OPERATOR ANAPHORA')) {
+    if (typeof lastUser.content === 'string' && !lastUser.content.includes('[PROYEKSI RUANG KEADAAN REVISI') && !lastUser.content.includes('[PROYEKSI OPERATOR ANAPHORA') && !lastUser.content.includes('[PROYEKSI REVISI & KOREKSI SOAL]') && !lastUser.content.includes('[PROYEKSI FORMAT HURUF MULTI-SOAL]')) {
       lastUser.content = calib.reconstructedUserPrompt;
     } else if (Array.isArray(lastUser.content)) {
       const textPart = lastUser.content.find(p => p && p.type === 'text' && typeof p.text === 'string');
-      if (textPart && !textPart.text.includes('[PROYEKSI RUANG KEADAAN REVISI') && !textPart.text.includes('[PROYEKSI OPERATOR ANAPHORA')) {
+      if (textPart && !textPart.text.includes('[PROYEKSI RUANG KEADAAN REVISI') && !textPart.text.includes('[PROYEKSI OPERATOR ANAPHORA') && !textPart.text.includes('[PROYEKSI REVISI & KOREKSI SOAL]') && !textPart.text.includes('[PROYEKSI FORMAT HURUF MULTI-SOAL]')) {
         textPart.text = calib.reconstructedUserPrompt;
       }
     }
@@ -4553,13 +4774,13 @@ function applyServerSideDecisionCalibration(body, provider = 'ollama', authentic
         const prevMsg = body.messages[j];
         if (prevMsg && prevMsg.role === 'assistant' && typeof prevMsg.content === 'string' && !prevMsg.content.includes('[Status Evaluasi:') && !prevMsg.content.includes('[Rekaman Evaluasi Sebelumnya:')) {
           const falsifiedTag = calib.falsifiedAnswer || 'Jawaban sebelumnya';
-          if (Array.isArray(calib.remainingOptions) && calib.remainingOptions.length > 0) {
+          if (!calib.isMultiQuestion && !calib.isMultiSelectQuestion && Array.isArray(calib.remainingOptions) && calib.remainingOptions.length > 0) {
             prevMsg.content = `[Rekaman Evaluasi Sebelumnya: Opsi Tersedia = ${calib.candidateOptions.join(' | ')}. Jawaban yang dipilih sebelumnya = "${falsifiedTag}" -> Status: Terfalsifikasi oleh pengguna (P = 0). Klasifikasi sebelumnya dibatalkan; evaluasi ulang opsi tersisa dari prinsip dasar.]`;
           } else {
             const cleanedPrior = prevMsg.content
               .replace(/(?:Soal\s+ini\s+tampaknya\s+tidak\s+memiliki\s+jawaban\s+yang\s+benar[^\n]*|Jika\s+platform\s+memaksa\s+memilih[^\n]*)/gi, '')
               .trim();
-            prevMsg.content = `${cleanedPrior}\n\n[Status Evaluasi: Hipotesis "${falsifiedTag}" terfalsifikasi (P = 0).]`.trim();
+            prevMsg.content = `${cleanedPrior}\n\n[Status Evaluasi: Jawaban sebelumnya dikoreksi pengguna — evaluasi ulang secara independen.]`.trim();
           }
           break;
         }
@@ -5087,9 +5308,10 @@ async function callLLMBackend({ prompt, system, messages, model, provider, endpo
     if (!key) throw new Error('OpenRouter API Key diperlukan untuk model cloud: ' + (rawModel || 'default'));
 
     const isAutoRouterActive = Boolean(isAutoRouter || allowFallbacks);
-    const isFreeModel = (rawModel || '').includes(':free') || (rawModel || '').endsWith('/free') || rawModel === 'openrouter/free';
-    const candidateModels = [rawModel];
-    if (isAutoRouterActive && isFreeModel && rawModel !== 'openrouter/free') {
+    const effectiveOpenRouterModel = rawModel || 'openrouter/free';
+    const isFreeModel = effectiveOpenRouterModel.includes(':free') || effectiveOpenRouterModel.endsWith('/free') || effectiveOpenRouterModel === 'openrouter/free';
+    const candidateModels = [effectiveOpenRouterModel];
+    if (isAutoRouterActive && isFreeModel && effectiveOpenRouterModel !== 'openrouter/free') {
       candidateModels.push('openrouter/free');
     }
 
@@ -5345,6 +5567,29 @@ async function callLLMBackend({ prompt, system, messages, model, provider, endpo
       try {
         const localFallbackModel = rawModel || resolvedPrimaryModel || 'llama3.2:3b';
         return await executeOllamaOnce('http://127.0.0.1:11434', localFallbackModel, null);
+      } catch (_) {}
+    }
+    // Jika mode auto (rawModel kosong) dan model default tidak terpasang di Ollama lokal (HTTP 404),
+    // deteksi model lokal yang tersedia di /api/tags dan coba sekali lagi secara otomatis.
+    if (!rawModel && /\[404\]|not found/i.test(String(primaryErr?.message || '')) && !process.env.VERCEL && !process.env.AWS_LAMBDA_FUNCTION_NAME) {
+      try {
+        const tagsJson = await new Promise((resTags) => {
+          const tReq = http.get('http://127.0.0.1:11434/api/tags', { timeout: 2500 }, (tRes) => {
+            let buf = '';
+            tRes.on('data', c => buf += c);
+            tRes.on('end', () => {
+              try { resTags(JSON.parse(buf)); } catch (_) { resTags(null); }
+            });
+          });
+          tReq.on('error', () => resTags(null));
+          tReq.on('timeout', () => { tReq.destroy(); resTags(null); });
+        });
+        const firstLocalModel = tagsJson && Array.isArray(tagsJson.models) && tagsJson.models[0]
+          ? (tagsJson.models[0].name || tagsJson.models[0].model || '')
+          : '';
+        if (firstLocalModel && firstLocalModel !== resolvedPrimaryModel) {
+          return await executeOllamaOnce('http://127.0.0.1:11434', firstLocalModel, null);
+        }
       } catch (_) {}
     }
     throw primaryErr;
@@ -14024,6 +14269,11 @@ async function requestHandler(req, res) {
     }
   }
 
+  // Bridge Anthropic lokal untuk Claude Code CLI di localhost (dikunci strictly loopback + runToken internal)
+  if (pathname.startsWith('/api/z21/claude-bridge/')) {
+    return await z21ClaudeCodeRunner.handleClaudeAnthropicBridgeRequest(req, res, pathname);
+  }
+
   // ===== RATE LIMIT (M22) — sebelum identitas agar banjir tak sempat menulis registry =====
   if (pathname.startsWith('/api') && pathname !== '/api/health' && pathname !== '/api/ping') {
     const retryAfter = rateLimitCheck(req, RATE_LIMIT_GENERAL);
@@ -14511,6 +14761,14 @@ async function requestHandler(req, res) {
         }
       }
 
+      if (id) {
+        try {
+          z21ClaudeCodeRunner.closeClaudeCodeSession(id);
+        } catch (ccCloseErr) {
+          console.warn('[z21 claude close on session delete]:', ccCloseErr.message);
+        }
+      }
+
       if (!fs.existsSync(sessFile)) {
         return sendJSON(res, 404, { error: `Sesi ${id} tidak ditemukan di penyimpanan Anda.` });
       }
@@ -14534,6 +14792,12 @@ async function requestHandler(req, res) {
           }
           delete dbActiveChatTasks[sid];
         }
+      }
+
+      try {
+        z21ClaudeCodeRunner.closeAllClaudeCodeSessions();
+      } catch (ccCloseAllErr) {
+        console.warn('[z21 claude close all on clear sessions]:', ccCloseAllErr.message);
       }
 
       const userDir = getUserSessionsDir(reqUserId);
@@ -15797,13 +16061,13 @@ async function requestHandler(req, res) {
   // Z21 ACTIVE-PROJECT AGENTIC DEV TOOLS (run_command, read_file, write_file, list_dir)
   // Khusus localhost + Mode Z21 dengan Workspace Jail, HITL Y/N & Docker/OS Sandbox
   // =========================================================================
-  const enforceStrictLocalhostZ21Dev = (reqObj, resObj, reqBody = null, parsedUrl = null) => {
+  const enforceStrictLocalhostAccess = (reqObj, resObj, denyMsg = 'Akses ditolak: fitur ini dikunci khusus localhost.') => {
     if (IS_VERCEL_ENV) {
       sendJSON(resObj, 403, {
         project_jail: true,
         success: false,
         blocked: true,
-        error: 'Akses ditolak: Z21 Project Dev Tools hanya aktif pada localhost.'
+        error: denyMsg
       });
       return false;
     }
@@ -15832,8 +16096,15 @@ async function requestHandler(req, res) {
         project_jail: true,
         success: false,
         blocked: true,
-        error: 'Akses ditolak: Z21 Project Dev Tools dikunci khusus localhost.'
+        error: denyMsg
       });
+      return false;
+    }
+    return true;
+  };
+
+  const enforceStrictLocalhostZ21Dev = (reqObj, resObj, reqBody = null, parsedUrl = null) => {
+    if (!enforceStrictLocalhostAccess(reqObj, resObj, 'Akses ditolak: Z21 Project Dev Tools dikunci khusus localhost.')) {
       return false;
     }
     const reqMode = String(
@@ -15869,9 +16140,10 @@ async function requestHandler(req, res) {
     const sp = reqUrlObj?.searchParams;
     const requested = (body && body.project_root ? String(body.project_root).trim() : '') || String(sp?.get('project_root') || '').trim();
     const rawGranted = body?.granted_roots ?? sp?.get('granted_roots');
-    const grantedRoots = Array.isArray(rawGranted)
+    const reqGranted = Array.isArray(rawGranted)
       ? rawGranted
       : (typeof rawGranted === 'string' && rawGranted.trim() ? rawGranted.split(',').map(s => s.trim()).filter(Boolean) : []);
+    const grantedRoots = Array.from(new Set([...reqGranted, ...Array.from(userSelectedZ21WorkDirs)]));
     const hasExplicitEnvRoot = Boolean(process.env.ZOZ_ACTIVE_PROJECT_ROOT && String(process.env.ZOZ_ACTIVE_PROJECT_ROOT).trim());
     const baseRoot = z21ProjectDevTools.resolveProjectRoot(process.env.ZOZ_ACTIVE_PROJECT_ROOT || WORKSPACE_ROOT);
     let activeRoot = baseRoot;
@@ -15892,7 +16164,9 @@ async function requestHandler(req, res) {
             activeRoot = realDir;
           }
         }
-      } catch (_) {}
+      } catch (rootErr) {
+        console.warn('[Z21 Dev] project_root resolve notice:', rootErr.message);
+      }
     }
     const presetRaw = (body && (body.permission_preset || body.permissionPreset)) || sp?.get('permission_preset') || '';
     const presetClean = String(presetRaw || '').trim().toLowerCase();
@@ -15944,11 +16218,387 @@ async function requestHandler(req, res) {
       trusted_workspaces: wsCtx.trustedRoots,
       permission_presets: ['request-review', 'default', 'auto', 'turbo'],
       tools: ['run_command', 'manage_task', 'read_file', 'write_file', 'edit_file', 'list_dir', 'grep_search'],
-      extended_tools: ['run_command', 'manage_task', 'read_file', 'select_lines', 'write_file', 'edit_file', 'list_dir', 'grep_search'],
+      extended_tools: ['run_command', 'manage_task', 'read_file', 'select_lines', 'write_file', 'edit_file', 'list_dir', 'grep_search', 'ptc_run_code'],
       line_selector_tool: 'select_lines',
+      ptc_tool: 'ptc_run_code',
+      deepseek_harness: {
+        version: 'v872',
+        ptc_scoped_repl: true,
+        repeat_tool_guard: true,
+        surface_compaction: true,
+        ordered_batch_scheduler: true,
+        deliverables_ledger: true
+      },
+      claude_code: z21ClaudeCodeRunner.getClaudeCodeStatus(),
       active_pty_sessions: activeTerminalSessions.size,
       ...caps
     });
+  }
+
+  if (pathname === '/api/z21/claude-code/status' && method === 'GET') {
+    if (!enforceStrictLocalhostZ21Dev(req, res, null, reqUrl)) return;
+    return sendJSON(res, 200, {
+      success: true,
+      ...z21ClaudeCodeRunner.getClaudeCodeStatus()
+    });
+  }
+
+  if (pathname === '/api/z21/claude-code/stream' && method === 'POST') {
+    const body = await safeParseBody(req);
+    if (!body) return;
+    if (!enforceStrictLocalhostZ21Dev(req, res, body, reqUrl)) return;
+    const statusInfo = z21ClaudeCodeRunner.getClaudeCodeStatus();
+    if (!statusInfo.available) {
+      return sendJSON(res, 503, {
+        success: false,
+        errorCode: 'CLAUDE_CODE_NOT_FOUND',
+        error: 'Claude Code CLI tidak ditemukan pada mesin host.'
+      });
+    }
+
+    const hostHeader = String(req.headers.host || '127.0.0.1:4040').trim();
+    const bridgeBaseUrl = `http://${hostHeader}`;
+    const abortCtrl = new AbortController();
+    let streamClosed = false;
+    const onClientAbort = () => {
+      if (!res.writableEnded) {
+        streamClosed = true;
+        abortCtrl.abort();
+      }
+    };
+    res.on('close', onClientAbort);
+    req.on('aborted', onClientAbort);
+
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no'
+    });
+
+    const emitSse = (eventName, data) => {
+      if (streamClosed || res.writableEnded || res.destroyed) return;
+      res.write(`event: ${eventName}\ndata: ${JSON.stringify(data || {})}\n\n`);
+    };
+
+    const keepAliveTimer = setInterval(() => {
+      if (!streamClosed && !res.writableEnded && !res.destroyed) {
+        res.write(': keepalive\n\n');
+      }
+    }, 15000);
+
+    try {
+      const devOpts = buildZ21DevToolOptions(body, reqUrl);
+      const authHeaderRaw = req.headers['authorization'] ? String(req.headers['authorization']).replace(/^Bearer\s+/i, '').trim() : '';
+      let storedWaOrKey = '';
+      if (waGateway && typeof waGateway.getAgentConfig === 'function') {
+        try {
+          storedWaOrKey = String(waGateway.getAgentConfig({ includeSecrets: true })?.secrets?.openRouterKey || '').trim();
+        } catch (waKeyErr) {
+          console.warn('[Claude Code Stream] waGateway secret lookup notice:', waKeyErr.message);
+        }
+      }
+      const resolvedOpenRouterKey = String(
+        body.openRouterKey ||
+        body.apiKey ||
+        req.headers['x-openrouter-key'] ||
+        req.headers['x-api-key'] ||
+        authHeaderRaw ||
+        storedWaOrKey ||
+        process.env.OPENROUTER_API_KEY ||
+        ''
+      ).replace(/^Bearer\s+/i, '').trim();
+
+      const rawCwdInput = String(body.projectCwd || body.cwd || devOpts.projectRoot || WORKSPACE_ROOT).trim();
+      let resolvedCwd = devOpts.projectRoot || WORKSPACE_ROOT;
+      if (rawCwdInput && rawCwdInput !== '.' && rawCwdInput !== './') {
+        try {
+          const expanded = z21ProjectDevTools.expandUserPathInput(rawCwdInput, WORKSPACE_ROOT, os.homedir(), true);
+          let absCwd = path.resolve(expanded);
+          if (fs.existsSync(absCwd) && fs.statSync(absCwd).isFile()) {
+            absCwd = path.dirname(absCwd);
+          }
+          if (fs.existsSync(absCwd) && fs.statSync(absCwd).isDirectory() && !z21ProjectDevTools.isBareDriveOrRoot(absCwd) && !z21ProjectDevTools.isCriticalSystemPath(absCwd)) {
+            resolvedCwd = fs.realpathSync(absCwd);
+            userSelectedZ21WorkDirs.add(resolvedCwd);
+          }
+        } catch (cwdErr) {
+          console.warn('[Claude Code Stream] projectCwd resolve notice:', cwdErr.message);
+        }
+      }
+
+      const outcome = await z21ClaudeCodeRunner.streamClaudeCodeTurn({
+        prompt: String(body.prompt || '').trim(),
+        sessionId: String(body.sessionId || body.session_id || 'default_z21').trim(),
+        claudeSessionUuid: String(body.claudeSessionUuid || body.claude_session_uuid || '').trim(),
+        cwd: resolvedCwd,
+        provider: String(body.provider || 'openrouter').trim(),
+        model: String(body.model || '').trim(),
+        openRouterKey: resolvedOpenRouterKey,
+        openRouterBaseUrl: String(body.openRouterBaseUrl || '').trim(),
+        ollamaEndpoint: String(body.ollamaEndpoint || 'http://127.0.0.1:11434').trim(),
+        ollamaApiKey: String(body.ollamaApiKey || process.env.OLLAMA_API_KEY || '').trim(),
+        effort: String(body.effort || 'medium').trim(),
+        permissionPreset: String(body.permissionPreset || body.permission_preset || 'auto').trim(),
+        bridgeBaseUrl,
+        abortSignal: abortCtrl.signal
+      }, emitSse);
+      emitSse('cc_done', {
+        ok: Boolean(outcome.ok),
+        code: outcome.code,
+        sessionUuid: outcome.sessionUuid || '',
+        workerPid: outcome.workerPid || null,
+        reusedWorker: Boolean(outcome.reusedWorker)
+      });
+    } catch (ccErr) {
+      emitSse('cc_error', { error: ccErr.message || String(ccErr) });
+    } finally {
+      clearInterval(keepAliveTimer);
+      if (!res.writableEnded && !res.destroyed) res.end();
+    }
+    return;
+  }
+
+  if (pathname === '/api/z21/claude-code/close' && method === 'POST') {
+    const body = await safeParseBody(req);
+    if (!body) return;
+    if (!enforceStrictLocalhostZ21Dev(req, res, body, reqUrl)) return;
+    const closedCount = body.all
+      ? z21ClaudeCodeRunner.closeAllClaudeCodeSessions({ preserveResume: Boolean(body.preserveResume) })
+      : (z21ClaudeCodeRunner.closeClaudeCodeSession(body.sessionId || body.session_id, { preserveResume: Boolean(body.preserveResume) }) ? 1 : 0);
+    return sendJSON(res, 200, {
+      success: true,
+      closed: closedCount,
+      ...z21ClaudeCodeRunner.getClaudeCodeStatus()
+    });
+  }
+
+  // =========================================================================
+  // INTERACTIVE AI WORKING DIRECTORY PICKER API (STRICT LOCALHOST ONLY)
+  // =========================================================================
+  if (pathname === '/api/z21/workdir/list' && method === 'GET') {
+    if (!enforceStrictLocalhostAccess(req, res, 'Akses ditolak: Pemilih direktori AI hanya tersedia di localhost.')) return;
+    const homeDir = os.homedir();
+    const rawQueryPath = String(reqUrl?.searchParams?.get('path') || '').trim();
+    let targetDir = WORKSPACE_ROOT;
+    if (rawQueryPath) {
+      try {
+        const expanded = z21ProjectDevTools.expandUserPathInput(rawQueryPath, WORKSPACE_ROOT, homeDir, true);
+        let cand = path.resolve(expanded);
+        if (fs.existsSync(cand) && fs.statSync(cand).isFile()) cand = path.dirname(cand);
+        if (fs.existsSync(cand) && fs.statSync(cand).isDirectory()) {
+          targetDir = z21ProjectDevTools.isBareDriveOrRoot(cand) ? cand : fs.realpathSync(cand);
+        }
+      } catch (dirErr) {
+        console.warn('[WorkDir List] path fallback notice:', dirErr.message);
+      }
+    }
+
+    const quickRoots = [];
+    const pushQuickRoot = (label, icon, dirPath) => {
+      try {
+        if (dirPath && fs.existsSync(dirPath) && fs.statSync(dirPath).isDirectory()) {
+          const resolved = z21ProjectDevTools.isBareDriveOrRoot(dirPath) ? dirPath : fs.realpathSync(dirPath);
+          if (!quickRoots.some(q => q.path.toLowerCase() === resolved.toLowerCase())) {
+            quickRoots.push({ label, icon, path: resolved });
+          }
+        }
+      } catch (qrErr) {
+        console.warn('[WorkDir List] quickRoot notice:', qrErr.message);
+      }
+    };
+    pushQuickRoot('Workspace Default', 'fa-solid fa-house-laptop', WORKSPACE_ROOT);
+    pushQuickRoot('Home (~)', 'fa-solid fa-user', homeDir);
+    pushQuickRoot('Desktop', 'fa-solid fa-desktop', path.join(homeDir, 'Desktop'));
+    pushQuickRoot('Downloads', 'fa-solid fa-download', path.join(homeDir, 'Downloads'));
+    pushQuickRoot('Documents', 'fa-solid fa-file-lines', path.join(homeDir, 'Documents'));
+
+    if (process.platform === 'win32') {
+      for (let code = 67; code <= 90; code++) {
+        const driveRoot = `${String.fromCharCode(code)}:\\`;
+        try {
+          if (fs.existsSync(driveRoot)) {
+            quickRoots.push({ label: `Drive ${String.fromCharCode(code)}:`, icon: 'fa-solid fa-hard-drive', path: driveRoot });
+          }
+        } catch (drvErr) {
+          console.warn('[WorkDir List] drive probe notice:', drvErr.message);
+        }
+      }
+    }
+
+    const directories = [];
+    let readError = '';
+    try {
+      const entries = fs.readdirSync(targetDir, { withFileTypes: true });
+      for (const ent of entries) {
+        if (!ent.isDirectory()) continue;
+        const name = ent.name;
+        if (name === '$Recycle.Bin' || name === 'System Volume Information') continue;
+        const fullPath = path.join(targetDir, name);
+        directories.push({
+          name,
+          path: fullPath,
+          isHidden: name.startsWith('.')
+        });
+      }
+      directories.sort((a, b) => {
+        if (a.isHidden !== b.isHidden) return a.isHidden ? 1 : -1;
+        return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+      });
+    } catch (lsErr) {
+      readError = lsErr.message || String(lsErr);
+    }
+
+    const parentCandidate = path.dirname(targetDir);
+    const parentPath = parentCandidate && parentCandidate !== targetDir ? parentCandidate : '';
+    const isSelectable = !z21ProjectDevTools.isBareDriveOrRoot(targetDir) && !z21ProjectDevTools.isCriticalSystemPath(targetDir);
+
+    return sendJSON(res, 200, {
+      success: true,
+      currentPath: targetDir,
+      currentName: path.basename(targetDir) || targetDir,
+      parentPath,
+      isSelectable,
+      defaultWorkspace: WORKSPACE_ROOT,
+      quickRoots,
+      directories: directories.slice(0, 300),
+      readError: readError || undefined
+    });
+  }
+
+  if (pathname === '/api/z21/workdir/select' && method === 'POST') {
+    const body = await safeParseBody(req);
+    if (!body) return;
+    if (!enforceStrictLocalhostAccess(req, res, 'Akses ditolak: Pemilih direktori AI hanya tersedia di localhost.')) return;
+    const rawTarget = String(body.path || '').trim();
+    const createSub = String(body.createSubfolder || '').trim();
+    if (!rawTarget) {
+      return sendJSON(res, 400, { success: false, error: 'Path direktori tidak boleh kosong.' });
+    }
+    try {
+      const expanded = z21ProjectDevTools.expandUserPathInput(rawTarget, WORKSPACE_ROOT, os.homedir(), true);
+      let baseDir = path.resolve(expanded);
+      if (fs.existsSync(baseDir) && fs.statSync(baseDir).isFile()) {
+        baseDir = path.dirname(baseDir);
+      }
+      if (!fs.existsSync(baseDir) || !fs.statSync(baseDir).isDirectory()) {
+        return sendJSON(res, 404, { success: false, error: `Direktori tidak ditemukan: ${rawTarget}` });
+      }
+      let finalDir = baseDir;
+      if (createSub) {
+        const cleanSub = createSub.replace(/[<>:"/\\|?*\x00-\x1F]/g, '').trim();
+        if (!cleanSub || cleanSub === '.' || cleanSub === '..' || cleanSub.includes('..') || cleanSub.length > 80) {
+          return sendJSON(res, 400, { success: false, error: 'Nama subfolder tidak valid.' });
+        }
+        finalDir = path.join(baseDir, cleanSub);
+        if (z21ProjectDevTools.isCriticalSystemPath(finalDir) || z21ProjectDevTools.isBareDriveOrRoot(finalDir)) {
+          return sendJSON(res, 403, { success: false, error: 'Subfolder tidak diizinkan pada lokasi sistem.' });
+        }
+        if (!fs.existsSync(finalDir)) {
+          fs.mkdirSync(finalDir, { recursive: true });
+        }
+      }
+      if (z21ProjectDevTools.isBareDriveOrRoot(finalDir) || z21ProjectDevTools.isCriticalSystemPath(finalDir)) {
+        return sendJSON(res, 400, {
+          success: false,
+          error: 'Pilih subfolder spesifik (bukan root drive langsung atau folder sistem Windows).'
+        });
+      }
+      const realDir = fs.realpathSync(finalDir);
+      userSelectedZ21WorkDirs.add(realDir);
+      return sendJSON(res, 200, {
+        success: true,
+        path: realDir,
+        name: path.basename(realDir) || realDir
+      });
+    } catch (selErr) {
+      return sendJSON(res, 400, { success: false, error: selErr.message || String(selErr) });
+    }
+  }
+
+  if (pathname === '/api/z21/workdir/pick-native' && method === 'POST') {
+    const body = await safeParseBody(req);
+    if (!body) return;
+    if (!enforceStrictLocalhostAccess(req, res, 'Akses ditolak: Dialog folder native hanya tersedia di localhost.')) return;
+    if (process.platform !== 'win32') {
+      return sendJSON(res, 400, {
+        success: false,
+        error: 'Dialog folder native OS saat ini khusus Windows; gunakan browser direktori di UI.'
+      });
+    }
+    let initDir = WORKSPACE_ROOT;
+    const rawInit = String(body.initialPath || '').trim();
+    if (rawInit) {
+      try {
+        const exp = z21ProjectDevTools.expandUserPathInput(rawInit, WORKSPACE_ROOT, os.homedir(), true);
+        const abs = path.resolve(exp);
+        if (fs.existsSync(abs) && fs.statSync(abs).isDirectory()) initDir = abs;
+      } catch (initErr) {
+        console.warn('[WorkDir PickNative] initDir fallback notice:', initErr.message);
+      }
+    }
+
+    const psScript = [
+      '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+      'Add-Type -AssemblyName System.Windows.Forms',
+      '$owner = New-Object System.Windows.Forms.Form',
+      '$owner.TopMost = $true',
+      '$dlg = New-Object System.Windows.Forms.FolderBrowserDialog',
+      '$dlg.Description = "Pilih Direktori / Folder Kerja AI (ZOZ Router)"',
+      '$dlg.ShowNewFolderButton = $true',
+      'if ($env:ZOZ_PICKER_INIT_DIR -and (Test-Path -LiteralPath $env:ZOZ_PICKER_INIT_DIR)) { $dlg.SelectedPath = $env:ZOZ_PICKER_INIT_DIR }',
+      '$res = $dlg.ShowDialog($owner)',
+      '$owner.Dispose()',
+      'if ($res -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.SelectedPath }'
+    ].join('; ');
+
+    try {
+      const pickerResult = await new Promise((resolve, reject) => {
+        const ps = spawn('powershell.exe', ['-NoProfile', '-Sta', '-Command', psScript], {
+          windowsHide: false,
+          env: { ...process.env, ZOZ_PICKER_INIT_DIR: initDir }
+        });
+        let stdoutStr = '';
+        let stderrStr = '';
+        const timeout = setTimeout(() => {
+          try { ps.kill(); } catch (killErr) { console.warn('[WorkDir PickNative] kill notice:', killErr.message); }
+          reject(new Error('Dialog pemilih folder ditutup karena timeout (120 detik).'));
+        }, 120000);
+        ps.stdout.on('data', (d) => { stdoutStr += d.toString('utf8'); });
+        ps.stderr.on('data', (d) => { stderrStr += d.toString('utf8'); });
+        ps.on('error', (err) => {
+          clearTimeout(timeout);
+          reject(err);
+        });
+        ps.on('close', (code) => {
+          clearTimeout(timeout);
+          if (code !== 0 && stderrStr.trim()) {
+            return reject(new Error(stderrStr.trim()));
+          }
+          resolve(stdoutStr.trim());
+        });
+      });
+
+      if (!pickerResult) {
+        return sendJSON(res, 200, { success: true, cancelled: true, path: '' });
+      }
+      if (z21ProjectDevTools.isBareDriveOrRoot(pickerResult) || z21ProjectDevTools.isCriticalSystemPath(pickerResult)) {
+        return sendJSON(res, 400, {
+          success: false,
+          error: 'Pilih subfolder spesifik (bukan root drive langsung atau folder sistem Windows).'
+        });
+      }
+      const realPicked = fs.existsSync(pickerResult) ? fs.realpathSync(pickerResult) : path.resolve(pickerResult);
+      userSelectedZ21WorkDirs.add(realPicked);
+      return sendJSON(res, 200, {
+        success: true,
+        cancelled: false,
+        path: realPicked,
+        name: path.basename(realPicked) || realPicked
+      });
+    } catch (nativeErr) {
+      return sendJSON(res, 500, { success: false, error: nativeErr.message || String(nativeErr) });
+    }
   }
 
   if ((pathname === '/api/z21/dev/run-command' || pathname === '/api/tools/z21-dev/run-command') && method === 'POST') {
@@ -16311,6 +16961,49 @@ async function requestHandler(req, res) {
       return sendJSON(res, st, {
         project_jail: true,
         success: false,
+        blocked: st === 403,
+        error: devErr.message || String(devErr)
+      });
+    }
+  }
+
+  if ((pathname === '/api/z21/dev/ptc-run' || pathname === '/api/tools/z21-dev/ptc-run') && method === 'POST') {
+    const body = await safeParseBody(req);
+    if (!body) return;
+    if (!enforceStrictLocalhostZ21Dev(req, res, body, reqUrl)) return;
+    try {
+      const devOpts = buildZ21DevToolOptions(body, reqUrl);
+      const sp = reqUrl.searchParams;
+      const result = await z21ProjectDevTools.executeZ21PtcProgram({
+        ...devOpts,
+        enableUserHome: body.enable_user_home !== false && body.enableUserHome !== false && devOpts.enableUserHome !== false,
+        sessionId: body.session_id || body.sessionId || sp?.get('session_id') || 'default_z21_ptc',
+        code: body.code ?? body.script ?? body.program ?? '',
+        timeoutMs: body.timeout_ms ?? body.timeoutMs,
+        maxToolCalls: body.max_tool_calls ?? body.maxToolCalls,
+        resetState: Boolean(body.reset_state ?? body.resetState),
+        readOnly: Boolean(body.read_only ?? body.readOnly)
+      });
+      if (result && result.requires_approval) {
+        return sendJSON(res, 200, { ...result, success: false, ok: false, requires_approval: true });
+      }
+      if (result && result.ok) {
+        return sendJSON(res, 200, { ...result, success: true });
+      }
+      const errText = String((result && result.error) || '');
+      const statusCode = (errText.includes('WORKSPACE_JAIL_BLOCK') || errText.includes('SENSITIVE_FILE_DENIED')) ? 403 : 400;
+      return sendJSON(res, statusCode, {
+        ...result,
+        success: false,
+        ok: false,
+        blocked: statusCode === 403
+      });
+    } catch (devErr) {
+      const st = mapZ21DevErrorStatus(devErr);
+      return sendJSON(res, st, {
+        project_jail: true,
+        success: false,
+        ok: false,
         blocked: st === 403,
         error: devErr.message || String(devErr)
       });
@@ -18215,6 +18908,174 @@ Gunakan Bahasa Indonesia yang jelas dengan format Markdown terstruktur:
       tenant.gateway.addSseClient(res);
     } catch (_) {}
     return;
+  }
+
+  // WhatsApp AI Agent Config (GET / POST) & Dry-Run Test (POST)
+  if (pathname === '/api/wa/agent/config' && method === 'GET') {
+    const tenant = getWaTenant(req, reqUrl);
+    if (!tenant.success) {
+      return sendJSON(res, tenant.status || 403, {
+        success: false,
+        error: tenant.error,
+        requiresPin: tenant.requiresPin,
+        userId: tenant.userId
+      });
+    }
+    const gw = tenant.gateway;
+    const cfg = typeof gw.getAgentConfig === 'function'
+      ? gw.getAgentConfig({ includeSecrets: false })
+      : { enabled: false, allowedJids: [], allowGroups: false };
+    const contacts = typeof gw.getContacts === 'function' ? gw.getContacts() : [];
+    const dmCount = contacts.filter(c => c && c.id && !c.id.endsWith('@g.us')).length;
+    const groupCount = contacts.filter(c => c && c.id && c.id.endsWith('@g.us')).length;
+    return sendJSON(res, 200, {
+      success: true,
+      config: cfg,
+      stats: {
+        totalContacts: contacts.length,
+        dmCount,
+        groupCount,
+        allowedCount: Array.isArray(cfg.allowedJids) ? cfg.allowedJids.length : 0
+      },
+      userId: tenant.userId,
+      isMaster: tenant.isMaster
+    });
+  }
+
+  if (pathname === '/api/wa/agent/config' && method === 'POST') {
+    if (isLocalWaRequest(req) && !isStrictLocalOriginHeader(req)) {
+      return sendJSON(res, 403, { success: false, error: 'Akses lintas-asal ke konfigurasi Agen AI WhatsApp ditolak.' });
+    }
+    const body = await safeParseBody(req);
+    if (!body) return;
+    const tenant = getWaTenant(req, reqUrl, body);
+    if (!tenant.success) {
+      return sendJSON(res, tenant.status || 403, {
+        success: false,
+        error: tenant.error,
+        requiresPin: tenant.requiresPin,
+        userId: tenant.userId
+      });
+    }
+    const gw = tenant.gateway;
+    if (body.clearLog && Array.isArray(gw._agentActivityLog)) {
+      gw._agentActivityLog = [];
+    }
+    const updatedCfg = typeof gw.setAgentConfig === 'function'
+      ? gw.setAgentConfig(body)
+      : {};
+    return sendJSON(res, 200, {
+      success: true,
+      config: updatedCfg,
+      userId: tenant.userId,
+      isMaster: tenant.isMaster
+    });
+  }
+
+  if (pathname === '/api/wa/agent/test' && method === 'POST') {
+    if (isLocalWaRequest(req) && !isStrictLocalOriginHeader(req)) {
+      return sendJSON(res, 403, { success: false, error: 'Akses lintas-asal ke simulasi Agen AI WhatsApp ditolak.' });
+    }
+    const body = await safeParseBody(req);
+    if (!body) return;
+    const tenant = getWaTenant(req, reqUrl, body);
+    if (!tenant.success) {
+      return sendJSON(res, tenant.status || 403, {
+        success: false,
+        error: tenant.error,
+        requiresPin: tenant.requiresPin,
+        userId: tenant.userId
+      });
+    }
+    const gw = tenant.gateway;
+    const testJid = String(body.jid || '').trim();
+    const incomingText = String(body.incomingText || '').trim();
+    if (!incomingText) {
+      return sendJSON(res, 400, { success: false, error: 'Pesan simulasi wajib diisi.' });
+    }
+
+    const previewCfg = (body.overrideConfig && typeof gw.normalizeAgentConfig === 'function')
+      ? gw.normalizeAgentConfig(body.overrideConfig, gw.getAgentConfig())
+      : gw.getAgentConfig();
+
+    const rawLower = testJid.toLowerCase();
+    const isGroup = rawLower.endsWith('@g.us');
+    const normalizedJid = isGroup
+      ? rawLower
+      : (typeof gw.normalizeWaTargetJid === 'function' ? gw.normalizeWaTargetJid(testJid, { allowGroup: previewCfg.allowGroups }) : testJid);
+
+    let safetyReason = 'ok';
+    let wouldAutoReply = true;
+    if (!previewCfg.enabled) {
+      wouldAutoReply = false;
+      safetyReason = 'agent_disabled';
+    } else if (!testJid || rawLower === 'status@broadcast' || rawLower.endsWith('@broadcast') || rawLower.endsWith('@newsletter') || rawLower.endsWith('@lid')) {
+      wouldAutoReply = false;
+      safetyReason = 'unsupported_jid';
+    } else if (isGroup && !previewCfg.allowGroups) {
+      wouldAutoReply = false;
+      safetyReason = 'group_blocked_safety';
+    } else if (!normalizedJid || !(previewCfg.allowedJids || []).includes(normalizedJid)) {
+      wouldAutoReply = false;
+      safetyReason = 'not_in_whitelist';
+    }
+
+    const contacts = typeof gw.getContacts === 'function' ? gw.getContacts() : [];
+    const matchedContact = contacts.find(c => c && (c.id === normalizedJid || c.id === testJid)) || null;
+
+    if (!wouldAutoReply && !body.forcePreview) {
+      return sendJSON(res, 200, {
+        success: true,
+        dryRun: true,
+        safetyCheck: {
+          wouldAutoReply: false,
+          reason: safetyReason,
+          isGroup,
+          normalizedJid
+        },
+        replyText: ''
+      });
+    }
+
+    try {
+      const sim = await generateWhatsAppAgentReply(gw, {
+        jid: normalizedJid || testJid || 'simulasi@s.whatsapp.net',
+        rawJid: testJid || normalizedJid,
+        message: { id: `sim_${Date.now()}`, text: incomingText, timestamp: Date.now(), fromMe: false },
+        contact: matchedContact,
+        dryRun: true,
+        overrideConfig: previewCfg,
+        transientSecrets: {
+          openRouterKey: body.openRouterKey || '',
+          ollamaApiKey: body.ollamaApiKey || ''
+        }
+      });
+      return sendJSON(res, 200, {
+        success: true,
+        dryRun: true,
+        safetyCheck: {
+          wouldAutoReply,
+          reason: safetyReason,
+          isGroup,
+          normalizedJid
+        },
+        replyText: sim.replyText,
+        modelUsed: sim.modelUsed
+      });
+    } catch (simErr) {
+      return sendJSON(res, 200, {
+        success: false,
+        dryRun: true,
+        safetyCheck: {
+          wouldAutoReply,
+          reason: safetyReason,
+          isGroup,
+          normalizedJid
+        },
+        replyText: '',
+        error: simErr.message || 'Gagal menjalankan simulasi AI.'
+      });
+    }
   }
 
   // MODE Z21 LOCALHOST ONLY: fetch_communication_context multi-source collector

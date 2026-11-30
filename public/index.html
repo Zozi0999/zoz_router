@@ -40,7 +40,7 @@
         }
       });
       try {
-        var currentVer = 'v20261126_v869auto1';
+        var currentVer = 'v20261130_v877_smart_qa';
         var savedVer = localStorage.getItem('__zoz_ver__');
         if (savedVer !== currentVer) {
           if (savedVer) {
@@ -53,7 +53,13 @@
           }
         }
       } catch (_) {}
-      window.__ZOZ_VERSION__ = 'v20261126_v869auto1';
+      try {
+        var _bootHost = String((window.location && window.location.hostname) || '').toLowerCase();
+        if ((_bootHost === 'localhost' || _bootHost === '127.0.0.1' || _bootHost === '[::1]') && localStorage.getItem('zoz_chat_mode') === 'whatsapp') {
+          document.documentElement.setAttribute('data-boot-chat-mode', 'whatsapp');
+        }
+      } catch (_) {}
+      window.__ZOZ_VERSION__ = 'v20261130_v877_smart_qa';
     })();
   </script>
   <title>ZOZ ROUTER</title>
@@ -115,8 +121,8 @@
   <script>(function(){var l=document.getElementById('mainKatexCssLink');function mark(){try{for(var i=0;i<document.styleSheets.length;i++){var s=document.styleSheets[i];if(s&&s.href&&s.href.indexOf('katex')!==-1){document.documentElement.classList.add('katex-css-ok');return;}}}catch(_){}}if(l){l.addEventListener('load',function(){document.documentElement.classList.add('katex-css-ok');});}window.addEventListener('DOMContentLoaded',mark);mark();})();</script>
   <!-- Stylesheet -->
   <link rel="stylesheet" href="xterm.css?v=20261017_v349">
-  <link rel="preload" as="style" href="style.css?v=v20261126_v869auto1">
-  <link rel="stylesheet" href="style.css?v=v20261126_v869auto1">
+  <link rel="preload" as="style" href="style.css?v=v20261130_v877_smart_qa">
+  <link rel="stylesheet" href="style.css?v=v20261130_v877_smart_qa">
 </head>
 <body class="theme-dark h-full w-full bg-[#07080c] text-slate-300 font-sans flex flex-col overflow-hidden bg-mesh-radial">
     <!-- BEGIN: ApplicationWindowHeader -->
@@ -1241,6 +1247,12 @@
               </div>
                 </div>
 
+                <!-- Interactive AI Working Directory Picker Button -->
+                <button class="p-1.5 rounded-lg hover:text-teal-300 hover:bg-white/[0.05] transition-colors composer-btn zoz-workdir-composer-btn" id="btnZ21PickWorkDir" type="button" title="Pilih Folder / Direktori Kerja AI" aria-label="Pilih Folder Kerja AI">
+                  <i class="fa-solid fa-folder-open zoz-workdir-btn-icon" aria-hidden="true"></i>
+                  <span class="zoz-workdir-btn-label" id="z21WorkDirBtnLabel">Folder</span>
+                </button>
+
                 <!-- Hidden indicator elements for connectome safety -->
                 <div class="image-model-menu-wrapper" id="imageModelMenuWrapper" style="display: none;">
                   <button class="composer-btn image-gen-toggle" id="imageGenToggleBtn" type="button" style="display: none;">
@@ -1491,21 +1503,196 @@
             </div>
             <div class="zoz-z21-effort-left" style="margin-top:8px;">
               <div class="zoz-z21-effort-pills">
-                <button type="button" class="zoz-z21-effort-pill is-active" id="btnZ21EffortLow" data-z21-effort="low" aria-pressed="true" title="Mode Low — 7 Agen Paralel (3 Analisis Struktur &amp; Tool + 4 Rencana Kontrak Edit) + 5 Putaran Eksekusi">
+                <button type="button" class="zoz-z21-effort-pill is-active" id="btnZ21EffortLow" data-z21-effort="low" aria-pressed="true" title="Mode Low — Cepat & Ringkas (--effort low pada Claude Code / 7 Agen pada Z21 Native)">
                   <i class="fa-solid fa-bolt"></i>
-                  <span>Low (7 Agen)</span>
+                  <span>Low</span>
                 </button>
-                <button type="button" class="zoz-z21-effort-pill" id="btnZ21EffortHigh" data-z21-effort="high" aria-pressed="false" title="Mode High — 20 Agen Paralel (2×5 Analisis Struktur, Code Map &amp; Tool + 2×5 Ide &amp; Kontrak Blueprint Matang) + 7 Putaran Eksekusi">
+                <button type="button" class="zoz-z21-effort-pill" id="btnZ21EffortHigh" data-z21-effort="high" aria-pressed="false" title="Mode High — Penalaran Mendalam (--effort high pada Claude Code / 20 Agen pada Z21 Native)">
                   <i class="fa-solid fa-layer-group"></i>
-                  <span>High (20 Agen)</span>
+                  <span>High</span>
                 </button>
-                <button type="button" class="zoz-z21-effort-pill is-locked" id="btnZ21EffortMax" data-z21-effort="max" aria-pressed="false" aria-disabled="true" title="Mode Max — Segera Hadir (Dikunci sementara untuk pematangan sistem Low &amp; High)">
-                  <i class="fa-solid fa-lock"></i>
-                  <span>Max (Segera)</span>
+                <button type="button" class="zoz-z21-effort-pill" id="btnZ21EffortMax" data-z21-effort="max" aria-pressed="false" title="Mode Max — Penalaran Maksimal (--effort max pada Claude Code CLI)">
+                  <i class="fa-solid fa-fire"></i>
+                  <span>Max</span>
+                </button>
+              </div>
+              <div class="zoz-z21-engine-switch" id="z21EngineSwitchRow" role="group" aria-label="Pilih Engine Eksekutor Mode Z21 Localhost" style="margin-top:8px;">
+                <span class="zoz-z21-engine-label">Mesin Eksekutor Z21:</span>
+                <div class="zoz-z21-effort-pills">
+                  <button type="button" class="zoz-z21-effort-pill is-active" id="btnZ21EngineClaudeCode" data-z21-engine="claude_code" aria-pressed="true" title="Jalankan Mode Z21 memakai Claude Code CLI resmi dengan model OpenRouter/Ollama pilihan Anda & tampilan pemikiran live">
+                    <i class="fa-solid fa-terminal"></i>
+                    <span>Claude Code CLI</span>
+                  </button>
+                  <button type="button" class="zoz-z21-effort-pill" id="btnZ21EngineNative" data-z21-engine="native" aria-pressed="false" title="Gunakan harness Z21 bawaan browser tanpa CLI eksternal">
+                    <i class="fa-solid fa-microchip"></i>
+                    <span>Z21 Bawaan</span>
+                  </button>
+                </div>
+              </div>
+              <div class="zoz-z21-engine-switch" id="z21SettingsWorkDirRow" style="margin-top:8px;">
+                <span class="zoz-z21-engine-label">Direktori Kerja AI:</span>
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0;flex:1;">
+                  <span class="zoz-z21-effort-summary-badge zoz-settings-workdir-badge" id="z21SettingsWorkDirBadge" title="Direktori kerja AI aktif">Default Workspace</span>
+                  <button type="button" class="zoz-z21-effort-pill" id="btnSettingsPickZ21WorkDir" title="Pilih atau ubah folder kerja AI (Claude Code &amp; Z21)">
+                    <i class="fa-solid fa-folder-open"></i>
+                    <span>Pilih Folder</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+            <small class="form-hint" id="z21ClaudeEngineStatusHint" style="margin-top:6px;">Di <code>localhost</code>, Mode Z21 memakai <strong>Claude Code CLI</strong> (tool <code>Read/Edit/Write/Bash/Grep/Glob/Task/Compact</code>) bertenaga model <strong>OpenRouter &amp; Ollama</strong> pilihan Anda, dengan pemikiran (Thinking) tampil real-time di UI.</small>
+          </div>
+
+          <!-- WhatsApp AI Agent Settings Card (Dipindahkan ke Pengaturan Di Bawah Usaha Pemikiran Agen Z21) -->
+          <div class="provider-status-card tts-settings-card wa-agent-settings-card" id="waAgentSettingsCard" role="group" aria-label="Pengaturan Agen AI WhatsApp (Auto-Reply)">
+            <div class="provider-status-header">
+              <div class="provider-status-indicator-box">
+                <span class="pulse-dot" id="waAgentSettingsDot"></span>
+                <span class="status-title"><i class="fa-solid fa-robot" style="color:#25D366;"></i> Agen AI WhatsApp (Auto-Reply)</span>
+                <span class="wa-agent-status-pill" id="waAgentMasterStatusBadge">OFF</span>
+              </div>
+              <div class="status-actions" style="display: flex; align-items: center; gap: 8px;">
+                <span class="wa-agent-status-pill" id="waAgentStatusPill" style="display: none;">OFF</span>
+                <label class="wa-agent-switch" for="chkWaAgentEnabled" title="Aktifkan atau matikan Agen AI WhatsApp">
+                  <input type="checkbox" id="chkWaAgentEnabled">
+                  <span class="wa-agent-slider"></span>
+                </label>
+              </div>
+            </div>
+            <small class="form-hint" style="margin-top:4px;">Jika ON, AI membalas otomatis pesan masuk WhatsApp <b>hanya</b> dari nomor pribadi yang dicentang di whitelist.</small>
+
+            <div class="wa-agent-settings-inner">
+              <div class="wa-agent-safety-banner" id="waAgentServerStaleAlert" style="display: none; background: rgba(239, 68, 68, 0.12); border-color: rgba(239, 68, 68, 0.4); color: #fecaca;">
+                <i class="fa-solid fa-triangle-exclamation" style="color: #f87171;"></i>
+                <div id="waAgentServerStaleText">Server backend belum memiliki endpoint Agen AI (/api/wa/agent/*). Silakan restart server <code>node server.js</code> lalu muat ulang halaman.</div>
+              </div>
+
+              <div class="wa-agent-safety-banner">
+                <i class="fa-solid fa-shield-halved"></i>
+                <div>
+                  <strong>Keamanan Anti-Grup &amp; Anti-Loop Aktif:</strong> Semua chat grup (<code>@g.us</code>), siaran, status, serta pesan dari diri sendiri diblokir otomatis. AI hanya merespons nomor DM pribadi di daftar putih.
+                </div>
+              </div>
+
+              <div class="wa-agent-grid">
+                <div class="wa-agent-col">
+                  <div class="wa-agent-section">
+                    <div class="wa-agent-label-row">
+                      <label for="inputWaAgentName">Nama Agen / Persona</label>
+                      <span class="wa-agent-hint">Tampil di instruksi AI</span>
+                    </div>
+                    <input type="text" id="inputWaAgentName" class="custom-input wa-agent-input" placeholder="Misal: Asisten Toko / Asisten Pribadi" maxlength="80">
+                  </div>
+
+                  <div class="wa-agent-section">
+                    <div class="wa-agent-label-row">
+                      <label for="textareaWaAgentPrompt">Perintah / Instruksi Khusus Agen di WhatsApp</label>
+                      <span class="wa-agent-hint">Tentukan tugas AI di sana</span>
+                    </div>
+                    <div class="wa-agent-presets-row">
+                      <button type="button" class="wa-agent-preset-btn" data-preset="cs">🛒 Admin / CS</button>
+                      <button type="button" class="wa-agent-preset-btn" data-preset="assistant">💼 Asisten Pribadi</button>
+                      <button type="button" class="wa-agent-preset-btn" data-preset="busy">⏳ Sedang Sibuk</button>
+                      <button type="button" class="wa-agent-preset-btn" data-preset="translator">🌐 Penerjemah</button>
+                    </div>
+                    <textarea id="textareaWaAgentPrompt" class="custom-input wa-agent-textarea" rows="4" placeholder="Contoh: Kamu adalah asisten pribadiku di WhatsApp. Jawab ramah dan ringkas, tanyakan keperluannya, dan beritahu jika mendesak akan segera saya hubungi balik."></textarea>
+                  </div>
+
+                  <div class="wa-agent-section">
+                    <div class="wa-agent-label-row">
+                      <label for="selectWaAgentModel">Model AI Penjawab</label>
+                      <button type="button" class="wa-agent-mini-btn" id="btnWaAgentUseActiveModel"><i class="fa-solid fa-wand-magic-sparkles"></i> Pakai Model Chat Aktif</button>
+                    </div>
+                    <div class="wa-agent-model-row">
+                      <select id="selectWaAgentProvider" class="custom-input wa-agent-select" aria-label="Provider AI">
+                        <option value="auto">Semua / Auto</option>
+                        <option value="ollama">Ollama</option>
+                        <option value="openrouter">OpenRouter</option>
+                      </select>
+                      <select id="selectWaAgentModel" class="custom-input wa-agent-select" aria-label="Pilih Model AI Penjawab">
+                        <option value="">Auto / Ikuti Model Chat Aktif</option>
+                      </select>
+                    </div>
+                    <input type="text" id="inputWaAgentModel" class="custom-input wa-agent-input" style="display: none;" placeholder="Masukkan ID model kustom (mis. qwen3:8b atau google/gemini-2.5-flash)">
+                    <div class="wa-agent-params-row">
+                      <div>
+                        <label for="inputWaAgentCooldownSec">Jeda Cooldown (detik)</label>
+                        <input type="number" id="inputWaAgentCooldownSec" class="custom-input wa-agent-input" min="0" max="300" value="3">
+                      </div>
+                      <div>
+                        <label for="inputWaAgentDelayMs">Delay Ketik (ms)</label>
+                        <input type="number" id="inputWaAgentDelayMs" class="custom-input wa-agent-input" min="0" max="10000" step="100" value="1200">
+                      </div>
+                      <div>
+                        <label for="inputWaAgentPrefix">Awali Teks (Opsional)</label>
+                        <input type="text" id="inputWaAgentPrefix" class="custom-input wa-agent-input" placeholder="Mis. [AI] " maxlength="20">
+                      </div>
+                    </div>
+                    <label class="wa-agent-checkbox-line">
+                      <input type="checkbox" id="chkWaAgentIncludeKeys" checked>
+                      <span>Gunakan API Key OpenRouter / Ollama dari browser agar Agen tetap bekerja di background</span>
+                    </label>
+                  </div>
+
+                  <div class="wa-agent-section wa-agent-whitelist-card">
+                    <div class="wa-agent-label-row">
+                      <label><i class="fa-solid fa-address-book"></i> Whitelist Nomor yang Boleh Dibalas</label>
+                      <span class="wa-agent-count-pill" id="waAgentWhitelistCountBadge">0 Nomor Dipilih</span>
+                    </div>
+
+                    <div class="wa-agent-manual-add-row">
+                      <input type="text" id="inputWaAgentAddPhone" class="custom-input wa-agent-input" placeholder="Tambah nomor manual (mis. 08123456789)">
+                      <button type="button" class="btn btn-sm btn-outline" id="btnWaAgentAddPhone" title="Tambahkan nomor ke daftar putih"><i class="fa-solid fa-plus"></i> Tambah</button>
+                    </div>
+
+                    <div class="wa-agent-search-actions">
+                      <input type="text" id="inputWaAgentContactSearch" class="custom-input wa-agent-input" placeholder="Cari nama atau nomor kontak DM...">
+                      <button type="button" class="wa-agent-mini-btn" id="btnWaAgentSelectAllDm">Pilih Semua DM</button>
+                      <button type="button" class="wa-agent-mini-btn" id="btnWaAgentClearAll">Kosongkan</button>
+                    </div>
+
+                    <div id="waAgentContactChecklist" class="wa-agent-contact-checklist">
+                      <!-- Populated dynamically -->
+                    </div>
+                    <div id="waAgentBlockedGroupsNote" class="wa-agent-groups-note"></div>
+                  </div>
+
+                  <div class="wa-agent-section wa-agent-sim-box">
+                    <div class="wa-agent-label-row">
+                      <label><i class="fa-solid fa-flask"></i> Uji Coba Simulasi (Tanpa Mengirim WA Asli)</label>
+                    </div>
+                    <select id="selectWaAgentTestTarget" class="custom-input wa-agent-select" aria-label="Pilih Target Simulasi">
+                      <option value="">-- Pilih Target Simulasi (DM atau Uji Blokir Grup) --</option>
+                      <option value="simulasi-grup@g.us">🛡️ Uji Keamanan: Grup WhatsApp (simulasi-grup@g.us)</option>
+                    </select>
+                    <div class="wa-agent-sim-input-row">
+                      <input type="text" id="inputWaAgentTestMsg" class="custom-input wa-agent-input" placeholder="Ketik contoh pesan masuk dari orang lain...">
+                      <button type="button" class="btn btn-sm btn-primary" id="btnWaAgentTestRun">
+                        <i class="fa-solid fa-play"></i> Uji
+                      </button>
+                    </div>
+                    <div id="waAgentTestResultBox" class="wa-agent-test-result" style="display: none;"></div>
+                  </div>
+
+                  <div class="wa-agent-section">
+                    <div class="wa-agent-label-row">
+                      <label><i class="fa-solid fa-clock-rotate-left"></i> Log Aktivitas Agen Terbaru</label>
+                      <button type="button" class="wa-agent-mini-btn" id="btnWaAgentClearLog">Bersihkan Log</button>
+                    </div>
+                    <div id="waAgentActivityLog" class="wa-agent-activity-log">
+                      <div class="wa-agent-log-empty">Belum ada aktivitas Agen AI.</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="wa-agent-settings-actions">
+                <span id="waAgentSaveFeedback" class="wa-agent-save-feedback"></span>
+                <button type="button" class="btn btn-sm btn-primary" id="btnSaveWaAiAgent" style="margin-left: auto;">
+                  <i class="fa-solid fa-floppy-disk"></i> Simpan Agen AI WA
                 </button>
               </div>
             </div>
-            <small class="form-hint" style="margin-top:6px;"><strong>Low (7 Agen)</strong>: <code>3</code> agen analisis + <code>4</code> agen rencana + <code>5</code> putaran eksekusi. <strong>High (20 Agen)</strong>: <code>2×5</code> agen analisis struktur &amp; peta baris kode + <code>2×5</code> agen kontrak blueprint matang + <code>7</code> putaran eksekusi ala Antigravity/Claude Code.</small>
           </div>
 
           <div class="form-group" style="display: none;">
@@ -3641,6 +3828,9 @@
               <button type="button" class="btn btn-sm btn-primary" id="btnOpenWaChatDirect">
                 <i class="fa-solid fa-comments"></i> Buka Chat WhatsApp Sekarang
               </button>
+              <button type="button" class="btn btn-sm btn-outline wa-agent-modal-trigger-btn" id="btnOpenWaAgentFromModal" title="Atur perintah Agen AI dan pilih nomor yang boleh dibalas otomatis">
+                <i class="fa-solid fa-robot"></i> Kelola Agen AI WA <span class="wa-agent-status-pill" id="waAgentModalStatusPill">OFF</span>
+              </button>
               <button type="button" class="btn btn-sm btn-outline" id="btnSyncWaProfilesModal" title="Sinkronkan foto profil & status WA kontak">
                 <i class="fa-solid fa-arrows-rotate"></i> Sinkron Profil
               </button>
@@ -4117,6 +4307,72 @@
     </div>
   </div>
 
+  <!-- ==================== 25. AI WORKING DIRECTORY PICKER MODAL ==================== -->
+  <div class="modal-backdrop" id="modalZ21WorkDirPicker" role="dialog" aria-modal="true" aria-labelledby="z21WorkDirModalTitle">
+    <div class="modal-card zoz-workdir-modal-card">
+      <div class="modal-header zoz-workdir-modal-header">
+        <div class="modal-title" id="z21WorkDirModalTitle">
+          <span class="zoz-workdir-modal-icon"><i class="fa-solid fa-folder-tree"></i></span>
+          <span>Pilih Direktori Kerja AI</span>
+        </div>
+        <button type="button" class="modal-close-btn" data-close="modalZ21WorkDirPicker" aria-label="Tutup pemilih direktori" title="Tutup"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+      <div class="modal-body zoz-workdir-modal-body">
+        <div class="zoz-workdir-top-bar">
+          <button type="button" class="btn btn-sm zoz-workdir-native-btn" id="btnZ21BrowseNativeOs" title="Buka dialog pemilih folder bawaan Windows Explorer">
+            <i class="fa-solid fa-window-restore"></i> <span>Pilih lewat Windows Explorer</span>
+          </button>
+          <span class="zoz-workdir-active-pill" id="z21WorkDirActiveBadge" title="Direktori kerja AI saat ini">Default Workspace</span>
+        </div>
+
+        <div class="zoz-workdir-path-row">
+          <input type="text" id="inputZ21WorkDirPath" class="custom-input zoz-workdir-path-input" placeholder="Ketik atau tempel path folder, mis. C:\Users\user\projek-ku" autocomplete="off" />
+          <button type="button" class="btn btn-sm btn-outline zoz-workdir-go-btn" id="btnZ21GoToTypedPath" title="Buka path di browser direktori">
+            <i class="fa-solid fa-arrow-right"></i> <span>Buka</span>
+          </button>
+        </div>
+
+        <div class="zoz-workdir-quick-roots" id="z21WorkDirQuickRoots" aria-label="Pintasan direktori cepat">
+          <!-- Populated dynamically -->
+        </div>
+
+        <div class="zoz-workdir-browser-bar">
+          <button type="button" class="btn btn-xs btn-outline zoz-workdir-up-btn" id="btnZ21WorkDirUp" title="Naik satu folder ke parent">
+            <i class="fa-solid fa-level-up-alt"></i> <span>Naik ..</span>
+          </button>
+          <div class="zoz-workdir-browser-current" id="z21WorkDirBrowserCurrent">Memuat direktori...</div>
+        </div>
+
+        <div class="zoz-workdir-newfolder-row">
+          <input type="text" id="inputZ21NewFolderName" class="custom-input zoz-workdir-newfolder-input" placeholder="Opsional: buat &amp; langsung pilih subfolder baru..." autocomplete="off" />
+          <button type="button" class="btn btn-xs btn-outline zoz-workdir-newfolder-btn" id="btnZ21CreateSubfolder" title="Buat subfolder baru di direktori saat ini dan pakai sebagai folder kerja AI">
+            <i class="fa-solid fa-folder-plus"></i> <span>+ Folder Baru</span>
+          </button>
+        </div>
+
+        <div class="zoz-workdir-folder-list" id="z21WorkDirFolderList" role="listbox" aria-label="Daftar subfolder">
+          <!-- Populated dynamically -->
+        </div>
+
+        <label class="zoz-workdir-autocheck">
+          <input type="checkbox" id="chkZ21AutoActivateMode" checked />
+          <span>Aktifkan <strong>Mode Z21</strong> secara otomatis saat memilih direktori kerja</span>
+        </label>
+      </div>
+      <div class="modal-footer zoz-workdir-modal-footer">
+        <button type="button" class="btn btn-sm btn-outline zoz-workdir-reset-btn" id="btnZ21ResetWorkDir">
+          <i class="fa-solid fa-rotate-left"></i> <span>Reset ke Default</span>
+        </button>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <button type="button" class="btn btn-sm btn-secondary" data-close="modalZ21WorkDirPicker">Batal</button>
+          <button type="button" class="btn btn-sm btn-primary-neon zoz-workdir-apply-btn" id="btnZ21ApplyWorkDir">
+            <i class="fa-solid fa-check"></i> <span>Gunakan Direktori Ini</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast Notification Container -->
   <div class="toast-container" id="toastContainer"></div>
 
@@ -4134,8 +4390,8 @@
   <script src="xterm.js?v=20261017_v349" defer></script>
   <script src="addon-fit.js?v=20261017_v349" defer></script>
   <!-- Reasoning suppression & Bayesian calibration engine (must load before app.js) -->
-  <script src="text-safety.js?v=v20261126_v869auto1" defer></script>
+  <script src="text-safety.js?v=v20261130_v877_smart_qa" defer></script>
   <!-- Application script -->
-  <script src="app.js?v=v20261126_v869auto1" defer></script>
+  <script src="app.js?v=v20261130_v877_smart_qa" defer></script>
 </body>
 </html>

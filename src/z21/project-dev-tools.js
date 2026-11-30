@@ -14,6 +14,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const vm = require('vm');
 const readline = require('readline');
 const { spawn, execFileSync } = require('child_process');
 
@@ -417,6 +418,36 @@ const Z21_PROJECT_TOOL_SCHEMAS = [
             description: 'Sertakan berkas tersembunyi non-rahasia (default false; .env & kredensial tetap diblokir).'
           }
         }
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'ptc_run_code',
+      description:
+        'DeepSeek Harness Programmatic Tool Calling (PTC · Scoped VM REPL): Jalankan skrip JavaScript/TypeScript async terisolasi dengan akses langsung ke `tools.{list_dir, grep_search, select_lines, read_file, edit_file, write_file}`, objek memori sesi persisten `state`, dan `inspect(...values)`. Gunakan saat perlu memeriksa beberapa berkas sekaligus, menyaring hasil, kalkulasi, atau menambal multi-lokasi dalam 1 putaran tanpa membengkakkan konteks.',
+      parameters: {
+        type: 'object',
+        properties: {
+          code: {
+            type: 'string',
+            description: 'Kode async JS/TS tingkat atas. Contoh: `const hits = await tools.grep_search({ query: "foo" }); inspect(hits.matches.slice(0, 5));`'
+          },
+          timeout_ms: {
+            type: 'integer',
+            description: 'Opsional (1000 - 25000 ms, default 15000): Batas waktu eksekusi skrip REPL.'
+          },
+          max_tool_calls: {
+            type: 'integer',
+            description: 'Opsional (1 - 20, default 16): Batas panggilan `tools.*` di dalam satu program.'
+          },
+          reset_state: {
+            type: 'boolean',
+            description: 'Opsional: Reset variabel `state` sesi PTC sebelum menjalankan kode (default false).'
+          }
+        },
+        required: ['code']
       }
     }
   }
@@ -3530,6 +3561,539 @@ function promptTerminalConfirmation(command, cwd) {
   });
 }
 
+function buildZ21PtcReplPreamble(sessionStateJson, maxInspectChars) {
+  return `
+  'use strict';
+  const __rawInvoke = globalThis.__z21HostInvoke;
+  const __rawInspect = globalThis.__z21HostInspect;
+  try { delete globalThis.__z21HostInvoke; } catch (_) {}
+  try { delete globalThis.__z21HostInspect; } catch (_) {}
+  const state = JSON.parse(${JSON.stringify(sessionStateJson || '{}')});
+  const __callBridge = async (toolName, args) => {
+    const payloadJson = JSON.stringify(args === undefined ? {} : args);
+    const respJson = await Promise.resolve(__rawInvoke(String(toolName), String(payloadJson || '{}')));
+    const parsed = JSON.parse(String(respJson || '{}'));
+    if (parsed && parsed.__ptcAbortApproval) {
+      const err = new Error('__PTC_REQUIRES_APPROVAL__');
+      err.__ptcRequiresApproval = true;
+      throw err;
+    }
+    if (parsed && parsed.__ptcBridgeError) {
+      throw new Error(String(parsed.__ptcBridgeError));
+    }
+    return parsed;
+  };
+  const tools = Object.freeze({
+    list_dir: (args = {}) => __callBridge('list_dir', args),
+    grep_search: (args = {}) => __callBridge('grep_search', args),
+    select_lines: (args = {}) => __callBridge('select_lines', args),
+    read_file: (args = {}) => __callBridge('read_file', args),
+    edit_file: (args = {}) => __callBridge('edit_file', args),
+    write_file: (args = {}) => __callBridge('write_file', args)
+  });
+  const inspect = (...values) => {
+    const serialized = values.map((v) => {
+      if (typeof v === 'string') return v;
+      if (v === undefined) return 'undefined';
+      if (v === null || typeof v === 'number' || typeof v === 'boolean' || typeof v === 'bigint') return String(v);
+      try {
+        return JSON.stringify(v, null, 2);
+      } catch (err) {
+        return String(v);
+      }
+    });
+    const maxSlice = Math.max(200, Number(${Number(maxInspectChars) || 14000}));
+    __rawInspect(serialized.join(' ').slice(0, maxSlice));
+  };
+  const console = Object.freeze({
+    log: (...args) => inspect(...args),
+    info: (...args) => inspect(...args),
+    warn: (...args) => inspect('[WARN]', ...args),
+    error: (...args) => inspect('[ERROR]', ...args)
+  });
+  const __exportStateJson = () => {
+    try { return JSON.stringify(state); } catch (_) { return '{}'; }
+  };
+`;
+}
+
+const Z21_PTC_REPL_MAX_SESSIONS = 64;
+const Z21_PTC_REPL_TTL_MS = 30 * 60 * 1000;
+const z21PtcReplSessionMap = new Map();
+
+function pruneExpiredPtcReplSessions() {
+  const now = Date.now();
+  for (const [sid, entry] of z21PtcReplSessionMap.entries()) {
+    if (!entry || (now - entry.updatedAt) > Z21_PTC_REPL_TTL_MS) {
+      z21PtcReplSessionMap.delete(sid);
+    }
+  }
+  while (z21PtcReplSessionMap.size > Z21_PTC_REPL_MAX_SESSIONS) {
+    const oldestKey = z21PtcReplSessionMap.keys().next().value;
+    if (!oldestKey) break;
+    z21PtcReplSessionMap.delete(oldestKey);
+  }
+}
+
+function getOrCreatePtcReplSession(sessionId = 'default_z21_ptc', resetState = false) {
+  pruneExpiredPtcReplSessions();
+  const sid = String(sessionId || 'default_z21_ptc').trim().slice(0, 120) || 'default_z21_ptc';
+  if (resetState || !z21PtcReplSessionMap.has(sid)) {
+    const fresh = { id: sid, stateData: {}, updatedAt: Date.now(), executions: 0 };
+    z21PtcReplSessionMap.set(sid, fresh);
+    return fresh;
+  }
+  const existing = z21PtcReplSessionMap.get(sid);
+  existing.updatedAt = Date.now();
+  return existing;
+}
+
+function clearZ21PtcReplSession(sessionId) {
+  if (!sessionId) {
+    z21PtcReplSessionMap.clear();
+    return true;
+  }
+  return z21PtcReplSessionMap.delete(String(sessionId).trim().slice(0, 120));
+}
+
+function stripPtcTypeScriptSyntax(rawCode) {
+  const source = String(rawCode || '');
+  const wrappedJsTest = `async function __ptcSyntaxCheck__() {\n${source}\n}`;
+  try {
+    new vm.Script(wrappedJsTest);
+    return { code: source, strippedTs: false };
+  } catch (jsErr) {
+    try {
+      const nodeMod = require('node:module');
+      if (nodeMod && typeof nodeMod.stripTypeScriptTypes === 'function') {
+        const stripped = nodeMod.stripTypeScriptTypes(wrappedJsTest, { mode: 'strip' });
+        const innerMatch = stripped.match(/^async function __ptcSyntaxCheck__\(\)\s*\{\n([\s\S]*)\n\}$/);
+        const cleanedInner = innerMatch ? innerMatch[1] : nodeMod.stripTypeScriptTypes(source, { mode: 'strip' });
+        new vm.Script(`async function __ptcSyntaxCheck__() {\n${cleanedInner}\n}`);
+        return { code: cleanedInner, strippedTs: true };
+      }
+    } catch (tsErr) {
+      throw new Error(`PTC_SYNTAX_ERROR: ${(tsErr && tsErr.message) || jsErr.message}`);
+    }
+    throw new Error(`PTC_SYNTAX_ERROR: ${jsErr.message}`);
+  }
+}
+
+async function executeZ21PtcProgram(options = {}) {
+  const rawCode = String(options.code ?? options.script ?? '').trim();
+  if (!rawCode) {
+    throw new Error('PTC_INPUT_ERROR: Parameter `code` wajib diisi.');
+  }
+  if (rawCode.length > 64000) {
+    throw new Error('PTC_INPUT_ERROR: Panjang kode melebihi batas maksimum 64.000 karakter.');
+  }
+
+  const startedAt = Date.now();
+  const timeoutMs = Math.min(25000, Math.max(1000, Math.floor(Number(options.timeoutMs ?? options.timeout_ms) || 15000)));
+  const maxToolCalls = Math.min(20, Math.max(1, Math.floor(Number(options.maxToolCalls ?? options.max_tool_calls) || 16)));
+  const maxInspectChars = 14000;
+  const readOnly = Boolean(options.readOnly ?? options.read_only);
+  const resetState = Boolean(options.resetState ?? options.reset_state);
+  const sessionId = String(options.sessionId ?? options.session_id ?? 'default_z21_ptc').trim() || 'default_z21_ptc';
+  const session = getOrCreatePtcReplSession(sessionId, resetState);
+
+  const sharedOpts = {
+    projectRoot: resolveProjectRoot(options.projectRoot),
+    enableUserHome: options.enableUserHome,
+    userHome: options.userHome,
+    cwdHint: options.cwdHint,
+    trustedRoots: options.trustedRoots,
+    grantedRoots: options.grantedRoots,
+    permissionPreset: options.permissionPreset,
+    approved: Boolean(options.approved),
+    approvedOutsideWorkspace: Boolean(options.approvedOutsideWorkspace ?? options.approved),
+    allowOutsideApproval: options.allowOutsideApproval,
+    nonWorkspacePolicy: options.nonWorkspacePolicy
+  };
+
+  let compiled;
+  try {
+    compiled = stripPtcTypeScriptSyntax(rawCode);
+  } catch (syntaxErr) {
+    return {
+      ok: false,
+      success: false,
+      error: syntaxErr.message,
+      tool_calls_count: 0,
+      dispatch_log: [],
+      mutated_files: [],
+      read_files: [],
+      state_keys: Object.keys(session.stateData || {}),
+      duration_ms: Date.now() - startedAt,
+      project_jail: true
+    };
+  }
+
+  const dispatchLog = [];
+  const mutatedFiles = new Set();
+  const readFiles = new Set();
+  const inspectedChunks = [];
+  let inspectCharCount = 0;
+  let toolCallsCount = 0;
+  let pendingApprovalResult = null;
+  let abortedByTimeout = false;
+
+  const appendInspect = (chunkText) => {
+    const str = String(chunkText || '');
+    if (!str || inspectCharCount >= maxInspectChars) return;
+    const remain = maxInspectChars - inspectCharCount;
+    const clipped = str.length > remain ? `${str.slice(0, Math.max(0, remain - 20))}\n...[TRUNCATED]` : str;
+    inspectedChunks.push(clipped);
+    inspectCharCount += clipped.length + 1;
+  };
+
+  const invokeBridgeTool = async (toolName, rawJsonArgs) => {
+    if (abortedByTimeout) {
+      return JSON.stringify({ __ptcBridgeError: 'PTC_TIMEOUT: Batas waktu eksekusi habis.' });
+    }
+    toolCallsCount += 1;
+    if (toolCallsCount > maxToolCalls) {
+      return JSON.stringify({ __ptcBridgeError: `PTC_TOOL_BUDGET_EXCEEDED: Maksimum ${maxToolCalls} pemanggilan tools.* per skrip tercapai.` });
+    }
+    let parsedArgs = {};
+    try {
+      const p = JSON.parse(String(rawJsonArgs || '{}'));
+      if (p && typeof p === 'object' && !Array.isArray(p)) parsedArgs = p;
+    } catch (_) {
+      parsedArgs = {};
+    }
+
+    const norm = String(toolName || '').trim().toLowerCase();
+    if (readOnly && (norm === 'edit_file' || norm === 'write_file')) {
+      dispatchLog.push({ seq: toolCallsCount, tool: norm, path: String(parsedArgs.path || ''), ok: false, mutated: false });
+      return JSON.stringify({ ok: false, success: false, error: `PTC_READ_ONLY: Tool \`${norm}\` dinonaktifkan pada mode baca-saja.` });
+    }
+
+    let subRes;
+    try {
+      if (norm === 'list_dir') {
+        subRes = listProjectDir({ ...sharedOpts, path: parsedArgs.path || parsedArgs.dir || '.', depth: parsedArgs.depth, sort_by: parsedArgs.sort_by, include_hidden: parsedArgs.include_hidden });
+      } else if (norm === 'grep_search') {
+        subRes = grepProjectSearch({ ...sharedOpts, query: parsedArgs.query ?? parsedArgs.pattern ?? '', path: parsedArgs.path || parsedArgs.file_path || '.', is_regex: parsedArgs.is_regex ?? parsedArgs.isRegex, case_sensitive: parsedArgs.case_sensitive ?? parsedArgs.caseSensitive, include_glob: parsedArgs.include_glob, max_results: parsedArgs.max_results, context_lines: parsedArgs.context_lines ?? parsedArgs.contextLines });
+      } else if (norm === 'select_lines') {
+        subRes = selectProjectFileLines({
+          ...sharedOpts,
+          path: parsedArgs.path || parsedArgs.file_path || parsedArgs.filePath || parsedArgs.filepath || parsedArgs.target_file || parsedArgs.file || '',
+          ranges: parsedArgs.ranges ?? parsedArgs.line_ranges ?? parsedArgs.lines,
+          start_line: parsedArgs.start_line ?? parsedArgs.startLine ?? parsedArgs.offset,
+          end_line: parsedArgs.end_line ?? parsedArgs.endLine,
+          limit: parsedArgs.limit,
+          around_line: parsedArgs.around_line ?? parsedArgs.aroundLine ?? parsedArgs.line,
+          context_lines: parsedArgs.context_lines ?? parsedArgs.contextLines ?? parsedArgs.context,
+          query: parsedArgs.query ?? parsedArgs.pattern,
+          symbol: parsedArgs.symbol ?? parsedArgs.section,
+          keywords: parsedArgs.keywords,
+          outline: parsedArgs.outline,
+          is_regex: parsedArgs.is_regex ?? parsedArgs.isRegex,
+          case_sensitive: parsedArgs.case_sensitive ?? parsedArgs.caseSensitive,
+          max_matches: parsedArgs.max_matches ?? parsedArgs.maxMatches
+        });
+      } else if (norm === 'read_file') {
+        subRes = readProjectFile({
+          ...sharedOpts,
+          path: parsedArgs.path || parsedArgs.file_path || parsedArgs.filePath || parsedArgs.file || '',
+          start_line: parsedArgs.start_line ?? parsedArgs.startLine ?? parsedArgs.offset,
+          end_line: parsedArgs.end_line ?? parsedArgs.endLine,
+          limit: parsedArgs.limit
+        });
+      } else if (norm === 'edit_file') {
+        subRes = editProjectFile(buildZ21EditFileOptions(sharedOpts, parsedArgs));
+      } else if (norm === 'write_file') {
+        subRes = writeProjectFile({
+          ...sharedOpts,
+          path: parsedArgs.path || parsedArgs.file_path || parsedArgs.filePath || '',
+          content: parsedArgs.content,
+          mode: parsedArgs.mode,
+          allow_destructive_shrink: Boolean(parsedArgs.allow_destructive_shrink ?? parsedArgs.allowDestructiveShrink)
+        });
+      } else {
+        return JSON.stringify({ __ptcBridgeError: `UNKNOWN_PTC_TOOL: "${norm}" tidak tersedia di tools.*` });
+      }
+    } catch (subErr) {
+      const targetStr = String(parsedArgs.path || parsedArgs.file_path || parsedArgs.dir || '');
+      dispatchLog.push({ seq: toolCallsCount, tool: norm, path: targetStr, ok: false, mutated: false, error: subErr.message || String(subErr) });
+      return JSON.stringify({ ok: false, success: false, error: subErr.message || String(subErr) });
+    }
+
+    if (subRes && subRes.requires_approval) {
+      pendingApprovalResult = { ...subRes, tool: norm };
+      dispatchLog.push({ seq: toolCallsCount, tool: norm, path: String(subRes.path || parsedArgs.path || ''), ok: false, requires_approval: true, mutated: false });
+      return JSON.stringify({ __ptcAbortApproval: true });
+    }
+
+    const resOk = Boolean(subRes && subRes.ok !== false);
+    const resPath = String(subRes?.abs_path || subRes?.path || parsedArgs.path || parsedArgs.file_path || '').trim();
+    const isMutation = (norm === 'edit_file' || norm === 'write_file') && resOk && Boolean(resPath);
+    if (isMutation) {
+      mutatedFiles.add(resPath);
+    } else if ((norm === 'read_file' || norm === 'select_lines') && resOk && resPath) {
+      readFiles.add(resPath);
+    }
+    dispatchLog.push({ seq: toolCallsCount, tool: norm, path: resPath, ok: resOk, mutated: isMutation });
+    return JSON.stringify(subRes || { ok: false });
+  };
+
+  let prevStateJson = '{}';
+  try {
+    prevStateJson = JSON.stringify(session.stateData || {});
+  } catch (_) {
+    prevStateJson = '{}';
+  }
+
+  const sandboxGlobals = Object.create(null);
+  sandboxGlobals.__z21HostInvoke = (tName, tArgsJson) => invokeBridgeTool(tName, tArgsJson);
+  sandboxGlobals.__z21HostInspect = (txt) => appendInspect(txt);
+  const vmCtx = vm.createContext(sandboxGlobals, {
+    name: `Z21_PTC_REPL_${session.id}`,
+    codeGeneration: { strings: false, wasm: false }
+  });
+
+  const runnerSource = `
+${buildZ21PtcReplPreamble(prevStateJson, maxInspectChars)}
+(async () => {
+  const __ptcReturnVal = await (async () => {
+${compiled.code}
+  })();
+  return {
+    returnVal: __ptcReturnVal,
+    stateJson: __exportStateJson()
+  };
+})();
+`;
+
+  let timerId = null;
+  try {
+    const script = new vm.Script(runnerSource, { filename: 'z21-ptc-program.js' });
+    const execPromise = Promise.resolve(script.runInContext(vmCtx, { timeout: Math.min(timeoutMs, 8000) }));
+    const timeoutPromise = new Promise((_, reject) => {
+      timerId = setTimeout(() => {
+        abortedByTimeout = true;
+        reject(new Error(`PTC_TIMEOUT: Eksekusi skrip melampaui batas ${timeoutMs}ms.`));
+      }, timeoutMs);
+    });
+
+    const outcome = await Promise.race([execPromise, timeoutPromise]);
+    if (outcome && typeof outcome.stateJson === 'string' && outcome.stateJson.length <= 131072) {
+      try {
+        const nextState = JSON.parse(outcome.stateJson);
+        if (nextState && typeof nextState === 'object' && !Array.isArray(nextState)) {
+          session.stateData = nextState;
+          session.updatedAt = Date.now();
+          session.executions += 1;
+        }
+      } catch (_) {}
+    }
+
+    let returnPreview = '';
+    if (outcome && outcome.returnVal !== undefined) {
+      try {
+        returnPreview = typeof outcome.returnVal === 'string'
+          ? outcome.returnVal.slice(0, 4000)
+          : JSON.stringify(outcome.returnVal, null, 2).slice(0, 4000);
+      } catch (_) {
+        returnPreview = String(outcome.returnVal).slice(0, 4000);
+      }
+    }
+
+    const inspectedOutput = inspectedChunks.join('\n').trim() || returnPreview || `(selesai tanpa inspect; ${toolCallsCount} sub-tool dipanggil)`;
+    return {
+      ok: true,
+      success: true,
+      session_id: session.id,
+      stripped_ts: compiled.strippedTs,
+      inspected_output: inspectedOutput,
+      has_inspect_calls: inspectedChunks.length > 0,
+      return_preview: returnPreview,
+      tool_calls_count: toolCallsCount,
+      dispatch_log: dispatchLog,
+      mutated_files: Array.from(mutatedFiles),
+      read_files: Array.from(readFiles),
+      state_keys: Object.keys(session.stateData || {}),
+      duration_ms: Date.now() - startedAt,
+      project_jail: true
+    };
+  } catch (err) {
+    if (pendingApprovalResult && (err?.__ptcRequiresApproval || err?.message === '__PTC_REQUIRES_APPROVAL__')) {
+      return {
+        ok: false,
+        success: false,
+        requires_approval: true,
+        outside_workspace: true,
+        reason: pendingApprovalResult.reason || 'Path berada di luar Active Workspaces.',
+        path: pendingApprovalResult.path || '',
+        abs_path: pendingApprovalResult.abs_path || '',
+        parent_dir: pendingApprovalResult.parent_dir || '',
+        tool: pendingApprovalResult.tool || 'ptc_run_code',
+        dispatch_log: dispatchLog,
+        mutated_files: Array.from(mutatedFiles),
+        read_files: Array.from(readFiles),
+        duration_ms: Date.now() - startedAt,
+        project_jail: true
+      };
+    }
+    return {
+      ok: false,
+      success: false,
+      error: (err && err.message) ? err.message : String(err),
+      inspected_output: inspectedChunks.join('\n').trim(),
+      tool_calls_count: toolCallsCount,
+      dispatch_log: dispatchLog,
+      mutated_files: Array.from(mutatedFiles),
+      read_files: Array.from(readFiles),
+      state_keys: Object.keys(session.stateData || {}),
+      duration_ms: Date.now() - startedAt,
+      project_jail: true
+    };
+  } finally {
+    if (timerId) clearTimeout(timerId);
+  }
+}
+
+function canonicalizeToolArguments(rawArgs) {
+  let obj = rawArgs;
+  if (typeof obj === 'string') {
+    const trimmed = obj.trim();
+    if (!trimmed) return '{}';
+    try {
+      obj = JSON.parse(trimmed);
+    } catch (_) {
+      return trimmed.slice(0, 1000);
+    }
+  }
+  const sortRec = (val) => {
+    if (val === null || val === undefined || typeof val !== 'object') return val;
+    if (Array.isArray(val)) return val.map(sortRec);
+    const sorted = {};
+    for (const k of Object.keys(val).sort()) {
+      sorted[k] = sortRec(val[k]);
+    }
+    return sorted;
+  };
+  try {
+    return JSON.stringify(sortRec(obj));
+  } catch (_) {
+    return String(rawArgs || '');
+  }
+}
+
+function createZ21RepeatToolGuard(opts = {}) {
+  const rawThresholds = Array.isArray(opts.thresholds) && opts.thresholds.length > 0 ? opts.thresholds : [2, 3, 5];
+  const thresholds = rawThresholds.map(n => Math.max(2, Number(n) || 2)).sort((a, b) => a - b);
+  const previewMax = Math.max(80, Number(opts.argumentsPreviewChars) || 500);
+  const state = { lastSignature: '', consecutiveCount: 0, totalReminders: 0 };
+
+  return {
+    reset() {
+      state.lastSignature = '';
+      state.consecutiveCount = 0;
+    },
+    getState() {
+      return { ...state };
+    },
+    observe(toolName, rawArgs, toolResult = null) {
+      const norm = String(toolName || '').trim().toLowerCase();
+      const ok = Boolean(toolResult && toolResult.ok !== false && toolResult.success !== false);
+      const isMutationBoundary = (
+        norm === 'manage_task' ||
+        ((norm === 'edit_file' || norm === 'write_file') && ok) ||
+        (norm === 'run_command' && ok) ||
+        (norm === 'ptc_run_code' && Array.isArray(toolResult?.mutated_files) && toolResult.mutated_files.length > 0)
+      );
+      if (isMutationBoundary) {
+        state.lastSignature = '';
+        state.consecutiveCount = 0;
+        return null;
+      }
+
+      const canonArgs = canonicalizeToolArguments(rawArgs);
+      const signature = `${norm}::${canonArgs}`;
+      if (signature === state.lastSignature) {
+        state.consecutiveCount += 1;
+      } else {
+        state.lastSignature = signature;
+        state.consecutiveCount = 1;
+      }
+
+      const maxThreshold = thresholds[thresholds.length - 1];
+      const hitThreshold = thresholds.includes(state.consecutiveCount) || state.consecutiveCount > maxThreshold;
+      if (!hitThreshold) return null;
+
+      state.totalReminders += 1;
+      const level = state.consecutiveCount >= maxThreshold ? 'critical' : (state.consecutiveCount >= 3 ? 'warning' : 'gentle');
+      const argsPreview = canonArgs.length > previewMax ? `${canonArgs.slice(0, previewMax - 3)}...` : canonArgs;
+      const suggestion = norm === 'edit_file'
+        ? 'Berhenti mengulang `edit_file` dengan target yang sama. Panggil `select_lines` untuk mengambil baris persis atau gunakan `ptc_run_code` (`tools.select_lines` + `tools.edit_file`).'
+        : 'Ubah strategi Anda: gunakan `ptc_run_code` untuk inspeksi/agregasi multi-berkas terprogram atau `select_lines` dengan rentang/kata kunci berbeda.';
+      return {
+        triggered: true,
+        level,
+        count: state.consecutiveCount,
+        toolName: norm,
+        argumentsPreview: argsPreview,
+        message: `[REPEAT-TOOL-GUARD (${level.toUpperCase()})]: Tool \`${norm}\` dipanggil berturut-turut ${state.consecutiveCount}x dengan argumen identik (${argsPreview}). ${suggestion}`
+      };
+    }
+  };
+}
+
+function isZ21ProjectToolConcurrencySafe(toolName) {
+  const norm = String(toolName || '').trim().toLowerCase();
+  return norm === 'read_file' || norm === 'select_lines' || norm === 'list_dir' || norm === 'grep_search';
+}
+
+async function executeZ21ProjectToolBatchOrdered(toolCalls, runSingleFn, options = {}) {
+  const list = Array.isArray(toolCalls) ? toolCalls : [];
+  const maxConcurrency = Math.min(16, Math.max(1, Math.floor(Number(options.maxConcurrency) || 8)));
+  const results = new Array(list.length);
+  if (list.length === 0) return results;
+
+  const runSafe = async (item, index) => {
+    try {
+      const out = await runSingleFn(item, index);
+      results[index] = out;
+      return out;
+    } catch (err) {
+      const recovery = {
+        recovered: true,
+        ok: false,
+        success: false,
+        error: `TOOL_CALL_RECOVERY: ${(err && err.message) ? err.message : String(err)}`
+      };
+      results[index] = recovery;
+      return recovery;
+    }
+  };
+
+  let idx = 0;
+  while (idx < list.length) {
+    const tc = list[idx];
+    const fnName = String((tc && tc.function && tc.function.name) || tc?.name || '').trim();
+    if (!isZ21ProjectToolConcurrencySafe(fnName)) {
+      await runSafe(tc, idx);
+      idx += 1;
+      continue;
+    }
+    const readWave = [];
+    while (idx < list.length) {
+      const nextTc = list[idx];
+      const nextName = String((nextTc && nextTc.function && nextTc.function.name) || nextTc?.name || '').trim();
+      if (!isZ21ProjectToolConcurrencySafe(nextName)) break;
+      readWave.push({ item: nextTc, index: idx });
+      idx += 1;
+    }
+    for (let offset = 0; offset < readWave.length; offset += maxConcurrency) {
+      const chunk = readWave.slice(offset, offset + maxConcurrency);
+      await Promise.all(chunk.map((entry) => runSafe(entry.item, entry.index)));
+    }
+  }
+  return results;
+}
+
 async function runZ21ProjectAgentLoop(options = {}) {
   if (typeof options.callLlm !== 'function') {
     throw new Error('AGENT_LOOP_ERROR: callLlm(payload) function wajib disediakan.');
@@ -3538,6 +4102,8 @@ async function runZ21ProjectAgentLoop(options = {}) {
   const maxTurns = Math.min(24, Math.max(1, Number(options.maxTurns) || 10));
   const sandboxMode = String(options.sandboxMode || 'host').toLowerCase();
   const allowlistPrefixes = Array.isArray(options.allowlistPrefixes) ? options.allowlistPrefixes : [];
+  const ptcSessionId = String(options.sessionId || `loop_${Date.now()}`).trim();
+  const repeatGuard = createZ21RepeatToolGuard({ thresholds: [2, 3, 5], argumentsPreviewChars: 500 });
   const sharedToolOpts = {
     projectRoot,
     enableUserHome: options.enableUserHome,
@@ -3578,7 +4144,7 @@ async function runZ21ProjectAgentLoop(options = {}) {
       };
     }
 
-    for (const tc of toolCalls) {
+    const batchRecords = await executeZ21ProjectToolBatchOrdered(toolCalls, async (tc) => {
       const fnName = String((tc.function && tc.function.name) || tc.name || '').trim();
       const rawArgs = tc.function ? tc.function.arguments : tc.arguments;
       let args = {};
@@ -3683,12 +4249,21 @@ async function runZ21ProjectAgentLoop(options = {}) {
           result = editProjectFile(buildZ21EditFileOptions(sharedToolOpts, args));
         } else if (fnName === 'grep_search') {
           result = grepProjectSearch({ ...sharedToolOpts, query: args.query, path: args.path || '.', is_regex: args.is_regex ?? args.isRegex, case_sensitive: args.case_sensitive ?? args.caseSensitive, include_glob: args.include_glob, max_results: args.max_results, context_lines: args.context_lines ?? args.contextLines ?? args.context });
+        } else if (fnName === 'ptc_run_code') {
+          result = await executeZ21PtcProgram({
+            ...sharedToolOpts,
+            sessionId: ptcSessionId,
+            code: args.code ?? args.script ?? '',
+            timeoutMs: args.timeout_ms ?? args.timeoutMs,
+            maxToolCalls: args.max_tool_calls ?? args.maxToolCalls,
+            resetState: Boolean(args.reset_state ?? args.resetState)
+          });
         } else {
           result = { ok: false, error: `UNKNOWN_TOOL: Tool "${fnName}" tidak terdaftar di Z21.` };
         }
         if (result && result.requires_approval && typeof options.onConfirmCommand === 'function') {
           const confirmedOutside = await options.onConfirmCommand({
-            command: `${fnName}: ${args.path || args.file_path || '.'}`,
+            command: `${fnName}: ${result.path || args.path || args.file_path || '.'}`,
             cwd: result.abs_path || result.path || sharedToolOpts.projectRoot,
             reason: result.reason,
             whitelisted: false
@@ -3701,6 +4276,7 @@ async function runZ21ProjectAgentLoop(options = {}) {
             else if (fnName === 'list_dir') result = listProjectDir({ ...approvedToolOpts, path: args.path || '.', depth: args.depth, sort_by: args.sort_by, include_hidden: args.include_hidden });
             else if (fnName === 'edit_file') result = editProjectFile(buildZ21EditFileOptions(approvedToolOpts, args));
             else if (fnName === 'grep_search') result = grepProjectSearch({ ...approvedToolOpts, query: args.query, path: args.path || '.', is_regex: args.is_regex ?? args.isRegex, case_sensitive: args.case_sensitive ?? args.caseSensitive, include_glob: args.include_glob, max_results: args.max_results, context_lines: args.context_lines ?? args.contextLines ?? args.context });
+            else if (fnName === 'ptc_run_code') result = await executeZ21PtcProgram({ ...approvedToolOpts, sessionId: ptcSessionId, code: args.code ?? args.script ?? '', timeoutMs: args.timeout_ms ?? args.timeoutMs, maxToolCalls: args.max_tool_calls ?? args.maxToolCalls, resetState: Boolean(args.reset_state ?? args.resetState) });
           } else {
             result = { ok: false, rejected_by_user: true, error: `USER_REJECTED_OUTSIDE_WORKSPACE: Akses ${fnName} ditolak oleh pengguna.` };
           }
@@ -3709,12 +4285,24 @@ async function runZ21ProjectAgentLoop(options = {}) {
         result = { ok: false, error: toolErr.message || String(toolErr) };
       }
 
-      trace.push({ turn, tool: fnName, args, result });
+      return { tc, fnName, args, result };
+    });
+
+    for (let rIdx = 0; rIdx < batchRecords.length; rIdx++) {
+      const rec = batchRecords[rIdx];
+      const tc = rec.tc || toolCalls[rIdx];
+      const fnName = rec.fnName || String((tc.function && tc.function.name) || tc.name || '').trim();
+      const args = rec.args || {};
+      const result = (rec && rec.recovered) ? rec : (rec.result || { ok: false, error: 'TOOL_CALL_RECOVERY: Kosong' });
+      const guardNotice = repeatGuard.observe(fnName, args, result);
+      const serializedResult = guardNotice ? { ...result, repeat_tool_guard: guardNotice.message } : result;
+
+      trace.push({ turn, tool: fnName, args, result: serializedResult });
       messages.push({
         role: 'tool',
         tool_call_id: tc.id || `call_${turn}_${trace.length}`,
         name: fnName,
-        content: JSON.stringify(result)
+        content: JSON.stringify(serializedResult)
       });
     }
   }
@@ -3737,6 +4325,8 @@ module.exports = {
   DEFAULT_MAX_OUTPUT_CHARS,
   resolveProjectRoot,
   isContainedInsideRealRoot,
+  isCriticalSystemPath,
+  isBareDriveOrRoot,
   loadAntigravityTrustedWorkspaces,
   resolveZ21WorkspaceContext,
   expandUserPathInput,
@@ -3761,6 +4351,14 @@ module.exports = {
   editProjectFile,
   listProjectDir,
   grepProjectSearch,
+  stripPtcTypeScriptSyntax,
+  getOrCreatePtcReplSession,
+  clearZ21PtcReplSession,
+  executeZ21PtcProgram,
+  canonicalizeToolArguments,
+  createZ21RepeatToolGuard,
+  isZ21ProjectToolConcurrencySafe,
+  executeZ21ProjectToolBatchOrdered,
   promptTerminalConfirmation,
   runZ21ProjectAgentLoop
 };

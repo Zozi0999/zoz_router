@@ -2095,17 +2095,19 @@
 
     // Guard v844: Jangan pernah membajak klarifikasi kontras ("buakan X tetapi Y") atau perintah/topik terminal, jaringan lokal, & coding sebagai revisi kuis!
     if (/\bbu?a?kan\b[\s\S]{2,90}\b(?:tetapi|tapi|melainkan)\b/i.test(clean)) return false;
-    if (/\b(?:terminal|powershell|cmd|bash|shell|sandbox|run_command|run_terminal|write_file|read_file|edit_file|list_dir|grep_search|jaringan|ajringan|wifi|wi-?fi|ssid|kecepatan|speedtest|internet|lokal|local|lan\b|wlan\b|router|gateway|server|cloudflare|cloundflare|root|ipconfig|ifconfig|netsh|netstat|ping|port|proses|cpu|ram|gpu|disk|baterai|kode|coding|script|skrip|berkas|file|folder|direktori|website|aplikasi|python|node|git)\b/i.test(lower)) {
+    if (/\b(?:terminal|powershell|cmd|bash|shell|sandbox|run_command|run_terminal|write_file|read_file|edit_file|list_dir|grep_search|ptc_run_code|jaringan|ajringan|wifi|wi-?fi|ssid|kecepatan|speedtest|internet|lokal|local|lan\b|wlan\b|router|gateway|server|cloudflare|cloundflare|root|ipconfig|ifconfig|netsh|netstat|ping|port|proses|cpu|ram|gpu|disk|baterai|kode|coding|script|skrip|berkas|file|folder|direktori|website|aplikasi|python|node|git)\b/i.test(lower)) {
       return false;
     }
 
     const QUIZ_FAILURE_FEEDBACK_REGEX = /\b(?:anda\s+)?(?:tidak|belum)\s+lulus\b|\b(?:gagal|failed|fail|not\s+passing|re-?take|retake)\b|\b(?:your\s+score|skor(?:\s+anda)?|score|nilai(?:\s+saya)?|passing(?:\s+grade|\s+score)?)\s*(?:is|:|=|adalah)?\s*"?\s*\d{1,3}\s*%/i;
     const QUIZ_REVISION_PHRASE_REGEX = /\b(?:ganti\s+(?:jawabannya|jawaban|opsi|pilihan)|coba\s+ganti|salah\s+ganti|masih\s+salah|bukan\s+itu|jawaban\s+(?:lain|kedua|baru|yang\s+benar|berikutnya)|pilih\s+(?:yang\s+)?lain|opsi\s+lain|alternatif\s+lain|jawaban\s+salah|salah\s+(?:jawabannya|opsinya|pilihannya)|koreksi\s+(?:jawabannya|pilihan)|revisi\s+jawaban|change\s+(?:the\s+)?answer|switch\s+(?:the\s+)?option|try\s+another\s+option|wrong\s+answer)\b/i;
+    const QUIZ_COMPLAINT_OR_CARDINALITY_REGEX = /\b(?:ngarang|mengarang|ngawur|asal-asalan|kacau|bodoh|idiot|tolol|tidak\s+boleh\s+kurang|kurang\s+(?:pilihannya|opsi|satu|1)|harus\s+lebih\s+dari|pilih(?:lah)?\s+lebih\s+dari\s+(?:1|satu)|lebih\s+dari\s+(?:1|satu)\s+(?:opsi|pilihan|jawaban)|salah\s+format|sesuaikan\s+abcd)\b/i;
     const LMS_QUIZ_FEEDBACK_REGEX = /\b(?:not\s+quite|that'?s\s+not\s+(?:quite\s+)?right|incorrect|almost(?:,\s+but)?|try\s+again|consider\s+the|think\s+about|pikirkan\s+kembali|kurang\s+tepat|belum\s+tepat)\b/i;
 
     if (QUIZ_REVISION_EXACT_REGEX.test(clean)) return true;
     if (QUIZ_FAILURE_FEEDBACK_REGEX.test(clean)) return true;
     if (QUIZ_REVISION_PHRASE_REGEX.test(clean)) return true;
+    if (QUIZ_COMPLAINT_OR_CARDINALITY_REGEX.test(clean)) return true;
     if (LMS_QUIZ_FEEDBACK_REGEX.test(clean)) return true;
 
     const hasErrorToken = /\b(?:salah+|slh|keliru|bukan|salahnya|salahk?an|wrong|incorrect|false|err|error)\b|not\s+(?:that|this|the\s+one|right|correct)/i.test(lower);
@@ -2131,7 +2133,121 @@
     return false;
   }
 
-  const QUIZ_INSTRUCTION_LINE_REGEX = /^(?:select|choose|pilih(?:lah)?|mark|check|centang)\s+(?:the\s+)?(?:all|one|two|three|four|five|\d+|satu|dua|tiga|empat|semua)(?:\s+(?:that|which)\s+apply|\s+correct|\s+options?|\s+answers?|\s+statements?|\s+jawaban|\s+opsi|\s+pilihan|\s+pernyataan)?(?:\s+yang\s+(?:benar|tepat|sesuai))?[.:!]?$/i;
+  const QUIZ_INSTRUCTION_LINE_REGEX = /^(?:select|choose|pilih(?:lah)?|mark|check|centang)\s+(?:the\s+)?(?:all|each|one|two|three|four|five|\d+|satu|dua|tiga|empat|semua)(?:\s+(?:that|which)\s+apply|\s+correct|\s+options?|\s+answers?|\s+statements?|\s+elements?|\s+jawaban|\s+opsi|\s+pilihan|\s+pernyataan)?(?:\s+yang\s+(?:benar|tepat|sesuai))?[.:!]?$/i;
+
+  function detectMultiSelectMeta(text) {
+    const raw = String(text || '');
+    const exactCountMatch = raw.match(/\b(?:select|choose|pilih(?:lah)?|memilih)\s+(?:the\s+)?(?:two|three|four|2|3|4|dua|tiga|empat)(?:\s+(?:that|which)\s+apply|\s+correct|\s+options?|\s+answers?|\s+statements?|\s+elements?|\s+jawaban|\s+opsi|\s+pilihan|\s+pernyataan)?\b/i);
+    if (exactCountMatch) {
+      let k = 2;
+      if (/\b(?:three|3|tiga)\b/i.test(exactCountMatch[0])) k = 3;
+      else if (/\b(?:four|4|empat)\b/i.test(exactCountMatch[0])) k = 4;
+      return { isMultiSelect: true, targetK: k };
+    }
+    const openMultiMatch =
+      /\b(?:select\s+all|select\s+each|choose\s+all|all\s+that\s+apply|all\s+(?:of\s+the\s+)?correct\s+(?:options?|answers?|statements?)|more\s+than\s+one|multiple\s+(?:options?|answers?|selections?))\b/i.test(raw) ||
+      /\b(?:memilih\s+semua\s+opsi|pilih(?:lah)?\s+semua|lebih\s+dari\s+(?:satu|1)|tidak\s+boleh\s+kurang\s+dari\s+(?:satu|1)|semua\s+opsi\s+yang\s+benar|lebih\s+dari\s+satu\s+pilihan)\b/i.test(raw) ||
+      /\b(?:which\s+of\s+the\s+following\s+(?:statements?|options?|items?|elements?)\s+are|statements?\s+are\s+true|decide\s+which\s+of\s+the\s+key\s+elements\s+.*\s+are)\b/i.test(raw);
+    if (openMultiMatch) {
+      return { isMultiSelect: true, targetK: 99 };
+    }
+    return { isMultiSelect: false, targetK: 1 };
+  }
+
+  function isLikelyNarrativeProseLine(line) {
+    const trimmed = String(line || '').trim();
+    if (!trimmed) return true;
+    if (trimmed.length > 185) return true;
+    const sentenceBreaks = (trimmed.match(/[.!?]\s+[A-Z]/g) || []).length;
+    if (sentenceBreaks >= 1 && trimmed.length > 95) return true;
+    if (trimmed.split(/\s+/).filter(Boolean).length > 26) return true;
+    return false;
+  }
+
+  function isQuestionHeaderStemText(stem) {
+    const s = String(stem || '').trim();
+    if (!s) return false;
+    if (/\?\s*$/.test(s) || /\?/.test(s)) return true;
+    if (/^\s*(?:read\s+this|assume\s+|assess\s+|analyze\s+|analyse\s+|evaluate\s+|consider\s+|identify\s+|explain\s+|which\s+|what\s+|why\s+|how\s+|when\s+|where\s+|who\s+|select\s+|choose\s+|determine\s+|decide\s+|manakah\b|apakah\b|bagaimana\b|mengapa\b|baca\b|perhatikan\b|asumsikan\b|tentukan\b|pilihlah\b)/i.test(s)) {
+      return true;
+    }
+    return false;
+  }
+
+  function extractStructuredQuizQuestions(textBlock) {
+    if (!textBlock || typeof textBlock !== 'string') return [];
+    const normalizedBlock = textBlock.replace(/([^\n])(["“'`])\s*(\d{1,2}[.)]\s+)/g, '$1\n$3');
+    const lines = normalizedBlock.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    if (lines.length < 3) return [];
+
+    const rawMatches = [];
+    for (let i = 0; i < lines.length; i++) {
+      const m = lines[i].match(/^(?:["“'`*\s]*)(?:Question\s+|Soal\s+|Nomor\s+)?(\d{1,2})[.)]\s+(.+)/i);
+      if (m) {
+        const num = parseInt(m[1], 10);
+        const rest = m[2].trim();
+        if (num >= 1 && num <= 50 && isQuestionHeaderStemText(rest)) {
+          rawMatches.push({ idx: i, number: num, stemFirstLine: rest });
+        }
+      }
+    }
+    if (rawMatches.length < 2) return [];
+
+    const questions = [];
+    for (let q = 0; q < rawMatches.length; q++) {
+      const start = rawMatches[q].idx;
+      const end = q + 1 < rawMatches.length ? rawMatches[q + 1].idx : lines.length;
+      const blockLines = [rawMatches[q].stemFirstLine, ...lines.slice(start + 1, end)];
+      const rawBlockText = blockLines.join('\n');
+
+      const explicitLabeled = [];
+      for (const bl of blockLines.slice(1)) {
+        const cl = bl.replace(/^[-*•]\s+/, '').replace(/\*\*/g, '').trim();
+        if (/^(?:\(?[A-Fa-f]\)|[A-Fa-f][.)]\s+)/.test(cl) && !isLikelyNarrativeProseLine(cl)) {
+          explicitLabeled.push(cl);
+        }
+      }
+
+      let candidateOpts = [];
+      let stemLines = [rawMatches[q].stemFirstLine];
+      if (explicitLabeled.length >= 2) {
+        candidateOpts = explicitLabeled.slice(0, 8);
+      } else {
+        let stemEndIdx = 0;
+        for (let k = 0; k < blockLines.length; k++) {
+          const ln = blockLines[k];
+          if (/\?["”'`]*\s*$/.test(ln) || QUIZ_INSTRUCTION_LINE_REGEX.test(ln) || isLikelyNarrativeProseLine(ln)) {
+            stemEndIdx = k;
+          }
+        }
+        stemLines = blockLines.slice(0, stemEndIdx + 1);
+        const tailLines = blockLines.slice(stemEndIdx + 1)
+          .map(l => l.replace(/^[-*•]\s+/, '').replace(/["”'`]+$/g, '').trim())
+          .filter(l => {
+            if (!l || QUIZ_INSTRUCTION_LINE_REGEX.test(l)) return false;
+            if (/^(?:submit|next(?:\s+question)?|sebelumnya|selanjutnya|selesaikan|jawab|berikan|tuliskan)\b/i.test(l) && l.length < 40) return false;
+            if (/\?\s*$/.test(l) || /^[-#>`*]/.test(l)) return false;
+            return !isLikelyNarrativeProseLine(l);
+          });
+        if (tailLines.length >= 2 && tailLines.length <= 8) {
+          candidateOpts = tailLines;
+        }
+      }
+
+      const cleanOpts = candidateOpts.map(o => o.replace(/^(?:\(?[A-Fa-f]\)\s+|[A-Fa-f][.)]\s+)/, '').trim()).filter(Boolean);
+      const indexedOptions = cleanOpts.map((co, idx) => `${String.fromCharCode(65 + idx)}. ${co}`);
+      const qMeta = detectMultiSelectMeta(rawBlockText);
+      questions.push({
+        number: rawMatches[q].number,
+        stem: stemLines.join(' ').trim(),
+        options: cleanOpts,
+        indexedOptions,
+        isMultiSelect: qMeta.isMultiSelect,
+        targetK: qMeta.targetK
+      });
+    }
+    return questions;
+  }
 
   function isPostHocProjectionQuery(text) {
     if (!text || typeof text !== 'string') return null;
@@ -2140,8 +2256,11 @@
     if (isRevisionQuery(clean)) return null;
     const lower = clean.toLowerCase();
 
-    // Guard: Abaikan sapaan murni atau soal kuis baru yang memiliki banyak baris
+    // Guard: Abaikan sapaan murni, keluhan/koreksi pengguna, atau soal kuis baru yang memiliki banyak baris
     if (/^(?:halo|hai|hi|hello|pagi|siang|sore|malam|tes|test|ping|ok|oke|makasih|terima\s+kasih|thanks|lanjut|next)[\s!.,?]*$/i.test(clean)) {
+      return null;
+    }
+    if (/\b(?:ngarang|mengarang|ngawur|asal|kacau|bodoh|idiot|tolol|salah|keliru|kurang|tidak\s+boleh|lebih\s+dari|ulang|tetapi|tapi|bukan)\b/i.test(lower)) {
       return null;
     }
     if (clean.split(/\r?\n/).filter(Boolean).length >= 3) return null;
@@ -2179,37 +2298,50 @@
     const lines = textBlock.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
     if (lines.length === 0) return [];
 
-    // 1. Cek opsi berlabel eksplisit (A., B., C., D. atau (A), (B), 1., 2.)
-    const labeled = [];
+    // Untuk prompt multi-soal bernomor, jangan pernah memipihkan semua opsi ke A..Q
+    if (!isAssistantText && extractStructuredQuizQuestions(textBlock).length >= 2) {
+      return [];
+    }
+
+    // 1. Cek opsi berlabel huruf eksplisit (A., B., C., D. atau (A), (B))
+    const labeledAlpha = [];
+    const labeledNumeric = [];
     for (const l of lines) {
       const cl = l.replace(/^[-*•]\s+/, '').trim();
-      if (/^(?:\(?[A-Fa-f]\)|[A-Fa-f][.)]\s+|\([1-6]\)\s+|[1-6][.)]\s+\S)/.test(cl)) {
-        // Hindari judul sub-bab bernomor pada teks asisten seperti "1. Inti Program" jika diikuti paragraf panjang
+      if (/^(?:\(?[A-Fa-f]\)|[A-Fa-f][.)]\s+)/.test(cl) && !isLikelyNarrativeProseLine(cl)) {
         if (isAssistantText && /^[1-6]\.\s+\*\*/.test(cl)) continue;
-        labeled.push(cl.replace(/\*\*/g, '').trim());
+        labeledAlpha.push(cl.replace(/\*\*/g, '').trim());
+      } else if (/^(?:\([1-6]\)\s+|[1-6][.)]\s+\S)/.test(cl) && !isQuestionHeaderStemText(cl) && !isLikelyNarrativeProseLine(cl)) {
+        if (isAssistantText && /^[1-6]\.\s+\*\*/.test(cl)) continue;
+        labeledNumeric.push(cl.replace(/\*\*/g, '').trim());
       }
     }
-    if (labeled.length >= 2) return labeled;
+    if (labeledAlpha.length >= 2 && labeledAlpha.length <= 8) return labeledAlpha;
+    if (labeledNumeric.length >= 2 && labeledNumeric.length <= 6) return labeledNumeric;
 
     if (!isAssistantText) {
       if (/\b(?:write_file|read_file|run_terminal|run_command|edit_file|list_dir|grep_search|sandbox|buat\s+berkas|buatkan\s+website|exit_code|stdout|stderr)\b/i.test(textBlock)) {
         return [];
       }
-      // Pada teks soal pengguna tanpa label huruf: pisahkan baris kalimat tanya utama & sub-instruksi ("Select the three that apply.") dari baris-baris opsi di bawahnya
+      // Jangan ekstrak daftar datar jika teks berisi soal bernomor tambahan ("2. ...") di dalamnya
+      if (lines.some((l, idx) => idx > 0 && /^(?:Question\s+|Soal\s+)?[2-9][.)]\s+/i.test(l) && isQuestionHeaderStemText(l.replace(/^(?:Question\s+|Soal\s+)?[2-9][.)]\s+/i, '')))) {
+        return [];
+      }
+      // Pada teks soal pengguna tunggal tanpa label huruf: pisahkan baris stem/narasi dari kandidat opsi
       let qIdx = lines.findIndex(l => /\?\s*$/.test(l) || /:\s*$/.test(l) || /\.\.\.\s*$/.test(l) || /\b(?:which|what|manakah|berikut|following|pilih|select|choose|pernyataan)\b/i.test(l));
-      while (qIdx !== -1 && qIdx + 1 < lines.length && (QUIZ_INSTRUCTION_LINE_REGEX.test(lines[qIdx + 1]) || /\?\s*$/.test(lines[qIdx + 1]) || /:\s*$/.test(lines[qIdx + 1]))) {
+      while (qIdx !== -1 && qIdx + 1 < lines.length && (QUIZ_INSTRUCTION_LINE_REGEX.test(lines[qIdx + 1]) || /\?\s*$/.test(lines[qIdx + 1]) || /:\s*$/.test(lines[qIdx + 1]) || isLikelyNarrativeProseLine(lines[qIdx + 1]))) {
         qIdx++;
       }
       const candidatePool = (qIdx !== -1 && lines.length >= qIdx + 3) ? lines.slice(qIdx + 1) : lines;
       const unlabeled = candidatePool
-        .map(l => l.replace(/^[-*•]\s+/, '').trim())
+        .map(l => l.replace(/^[-*•]\s+/, '').replace(/["”'`]+$/g, '').trim())
         .filter(l => {
           if (/^(?:jawab|berikan|pilih|tuliskan)\s+(?:singkat|langsung|hanya|saja|jawaban)/i.test(l)) return false;
           if (QUIZ_INSTRUCTION_LINE_REGEX.test(l)) return false;
-          const wc = l.split(/\s+/).filter(Boolean).length;
-          return wc >= 1 && wc <= 36 && !/\?\s*$/.test(l);
+          if (isQuestionHeaderStemText(l) && /\?$/.test(l)) return false;
+          return !isLikelyNarrativeProseLine(l) && !/\?\s*$/.test(l);
         });
-      if (unlabeled.length >= 2 && (qIdx !== -1 || unlabeled.every(l => l.split(/\s+/).length <= 12))) {
+      if (unlabeled.length >= 2 && unlabeled.length <= 8 && (qIdx !== -1 || unlabeled.every(l => l.split(/\s+/).length <= 12))) {
         return unlabeled;
       }
     } else {
@@ -2900,15 +3032,9 @@
     const lower = raw.toLowerCase();
 
     // 1. Deteksi Kardinalitas & Multi-Select (|Y| = k)
-    const multiSelectMatch = raw.match(/\b(?:select|choose|pilih(?:lah)?)\s+(?:the\s+)?(?:all|two|three|four|2|3|4|dua|tiga|empat|semua)(?:\s+(?:that|which)\s+apply|\s+correct|\s+options?|\s+answers?|\s+statements?|\s+jawaban|\s+opsi|\s+pilihan|\s+pernyataan)?/i);
-    const isMultiSelect = Boolean(multiSelectMatch);
-    let targetK = 1;
-    if (isMultiSelect) {
-      if (/\b(?:two|2|dua)\b/i.test(multiSelectMatch[0])) targetK = 2;
-      else if (/\b(?:three|3|tiga)\b/i.test(multiSelectMatch[0])) targetK = 3;
-      else if (/\b(?:four|4|empat)\b/i.test(multiSelectMatch[0])) targetK = 4;
-      else if (/\b(?:all|semua)\b/i.test(multiSelectMatch[0])) targetK = 99;
-    }
+    const multiMeta = detectMultiSelectMeta(raw);
+    const isMultiSelect = multiMeta.isMultiSelect;
+    const targetK = multiMeta.targetK;
 
     // 2. Deteksi Polaritas Operator Soal P_op ∈ {+1, -1} (Negasi / Kecuali / Bukan)
     const isNegativePolarity = /\b(?:not|never|except|without|tidak|bukan|kecuali|bukanlah|salah\s+satu\s+yang\s+bukan|tidak\s+termasuk)\b/i.test(lower);
@@ -3033,21 +3159,19 @@
     }
 
     const multiRule = isMultiSelect
-      ? `- KARDINALITAS TARGET: Pilih TEPAT ${targetK === 99 ? 'seluruh' : targetK} opsi yang benar (|Y| = ${targetK === 99 ? 'k' : targetK}). DILARANG memilih kurang atau lebih dari jumlah ini!`
-      : '- KARDINALITAS TARGET: Pilih TEPAT 1 opsi kanonik (|Y| = 1).';
+      ? `- KARDINALITAS TARGET: Pilih SEMUA opsi yang benar sesuai syarat soal (${targetK === 99 ? 'bisa lebih dari 1 opsi' : `tepat ${targetK} opsi`}). JANGAN terpaku memilih hanya 1 opsi jika beberapa opsi benar!`
+      : '- KARDINALITAS TARGET: Pilih opsi terbaik yang paling akurat sesuai premis soal (atau cek apakah ada soal bernomor yang bersifat multi-pilih).';
 
     const polarityRule = isNegativePolarity
-      ? '- POLARITAS OPERATOR P_op = -1 (NEGASI / KECUALI / NOT): Anda mencari opsi yang TIDAK memenuhi kriteria atau merupakan PENGECUALIAN. Evaluasi negasi secara ketat!'
-      : '- POLARITAS OPERATOR P_op = +1 (AFIRMATIF): Anda mencari opsi yang benar secara faktual.';
+      ? '- POLARITAS NEGASI / KECUALI / NOT: Perhatikan kata negasi ("NOT", "KECUALI", "BUKAN") dan cari opsi yang merupakan pengecualian atau tidak memenuhi kriteria.'
+      : '- POLARITAS AFIRMATIF: Cari opsi yang benar secara faktual dan konseptual.';
 
-    const mathematicalFearDirective = `[SENSOR AVERSI KESALAHAN MATEMATIS MURNI — Φ_fear = ${fearPct}%, a = ${lossLinexParam}]:
-1. FUNGSI KERUGIAN LINEX ASIMETRIS: L(e) = (2/a^2) * (exp(a*e) - a*e - 1) -> ∞.
-   Penalti kerugian untuk kesalahan tebakan distractor adalah TAK HINGGA (∞). DILARANG KERAS memilih opsi berdasarkan kemiripan kata umum semata.
-2. OPERATOR AKSIOMA BATASAN SOAL:
+    const mathematicalFearDirective = `[DISIPLIN VERIFIKASI JAWABAN]:
+1. ANALISIS PRINSIP DASAR: Verifikasi setiap opsi secara independen dari konteks/definisi tepatnya, bukan tebakan kemiripan kata.
+2. ATURAN SOAL:
    ${stageRules.length > 0 ? stageRules.join('\n   ') + '\n   ' : ''}${multiRule}
    ${polarityRule}
-3. TABEL KEBENARAN DEDUKTIF v(O_i) ∈ {0, 1}:
-   Uji setiap opsi secara independen terhadap kondisi batas premis. Pilih himpunan opsi dengan valuasi v(O) = 1 yang meminimalkan Linex Loss L.`;
+3. PEMETAAN HURUF PER SOAL: Setiap nomor soal yang berdiri sendiri selalu dimulai ulang dari A, B, C, D...`;
 
     return {
       fearIndex,
@@ -3165,78 +3289,94 @@
     const effectiveIsRevision = isRevision && !(lastAssistantInSession && lastAssistantInSession.isEmptyFallback);
     const parentQuiz = effectiveIsRevision ? extractParentQuizContext(sessionObj, fallbackSessions) : null;
 
-    if (effectiveIsRevision && parentQuiz && parentQuiz.candidateOptions.length >= 2) {
-      const falsifiedList = Array.isArray(parentQuiz.falsifiedAnswers) && parentQuiz.falsifiedAnswers.length > 0
-        ? parentQuiz.falsifiedAnswers
-        : (parentQuiz.previousAnswer ? [parentQuiz.previousAnswer] : []);
-      const cleanFalsifiedSet = falsifiedList
-        .map(f => String(f || '').replace(/^(?:\(?[A-Fa-f]\)\s+|[A-Fa-f][.)]\s+)/, '').toLowerCase().trim())
-        .filter(Boolean);
+    if (effectiveIsRevision) {
+      const parentQuestions = parentQuiz?.userText ? extractStructuredQuizQuestions(parentQuiz.userText) : [];
+      const parentMultiMeta = detectMultiSelectMeta(`${raw}\n${parentQuiz?.userText || ''}`);
+      const isMultiQuestionRev = parentQuestions.length >= 2 || parentMultiMeta.isMultiSelect;
 
-      const remainingOptions = parentQuiz.candidateOptions.filter(opt => {
-        const cleanOpt = opt.replace(/^(?:\(?[A-Fa-f]\)\s+|[A-Fa-f][.)]\s+)/, '').toLowerCase().trim();
-        return !cleanFalsifiedSet.some(cf => cleanOpt === cf || (cf.length >= 5 && (cleanOpt.includes(cf) || cf.includes(cleanOpt))));
-      });
-      const effectiveOpts = remainingOptions.length > 0 ? remainingOptions : parentQuiz.candidateOptions;
-      const effectiveK = Math.max(2, effectiveOpts.length);
-      const uniformPrior = Number((1 / effectiveK).toFixed(4));
-      const maxEntropyBits = Number(Math.log2(effectiveK).toFixed(4));
-      const calibratedTemp = 0.12;
-      const calibratedTopP = 0.90;
-      const falsifiedStr = falsifiedList.join('; ') || parentQuiz.previousAnswer;
+      if (!isMultiQuestionRev && parentQuiz && parentQuiz.candidateOptions.length >= 2) {
+        const falsifiedList = Array.isArray(parentQuiz.falsifiedAnswers) && parentQuiz.falsifiedAnswers.length > 0
+          ? parentQuiz.falsifiedAnswers
+          : (parentQuiz.previousAnswer ? [parentQuiz.previousAnswer] : []);
+        const cleanFalsifiedSet = falsifiedList
+          .map(f => String(f || '').replace(/^(?:\(?[A-Fa-f]\)\s+|[A-Fa-f][.)]\s+)/, '').toLowerCase().trim())
+          .filter(Boolean);
 
-      const reconstructedUserPrompt = `${raw}\n\n[PROYEKSI RUANG KEADAAN REVISI (P(H_falsified) = 0)]:\n` +
-        (parentQuiz.userText ? `- Soal Asli: ${parentQuiz.userText.replace(/\r?\n/g, ' | ')}\n` : '') +
-        `- Opsi Terfalsifikasi (P = 0, JANGAN DIPILIH): ${falsifiedStr}\n` +
-        `- Ruang Opsi Tersisa (P_0 = 1/${effectiveOpts.length}): ${effectiveOpts.map((o, i) => `(${i + 1}) ${o}`).join(' ; ')}\n` +
-        `- Instruksi Eksak: Pilih tepat 1 opsi yang paling benar dari Ruang Opsi Tersisa di atas dan tuliskan di baris pertama beserta alasan konseptual mengapa opsi tersebut benar (batalkan klaim sebelumnya bahwa tidak ada opsi yang tepat).`;
+        const remainingOptions = parentQuiz.candidateOptions.filter(opt => {
+          const cleanOpt = opt.replace(/^(?:\(?[A-Fa-f]\)\s+|[A-Fa-f][.)]\s+)/, '').toLowerCase().trim();
+          return !cleanFalsifiedSet.some(cf => cleanOpt === cf || (cf.length >= 5 && (cleanOpt.includes(cf) || cf.includes(cleanOpt))));
+        });
+        const effectiveOpts = remainingOptions.length > 0 ? remainingOptions : parentQuiz.candidateOptions;
+        const effectiveK = Math.max(2, effectiveOpts.length);
+        const uniformPrior = Number((1 / effectiveK).toFixed(4));
+        const maxEntropyBits = Number(Math.log2(effectiveK).toFixed(4));
+        const calibratedTemp = 0.16;
+        const calibratedTopP = 0.90;
+        const falsifiedStr = falsifiedList.join('; ') || parentQuiz.previousAnswer;
 
-      const calibrationDirective = `[KOREKSI BAYESIAN: Opsi "${falsifiedStr}" salah (P = 0). Evaluasi sisa opsi: ${effectiveOpts.join(', ')} (P_0 = 1/${effectiveOpts.length}). Langsung berikan satu opsi pengganti terbaik di baris pertama beserta alasan ringkas tanpa meminta pengguna mengulang soal.]`;
+        const reconstructedUserPrompt = `${raw}\n\n[PROYEKSI RUANG KEADAAN REVISI (P(H_falsified) = 0)]:\n` +
+          (parentQuiz.userText ? `- Soal Asli: ${parentQuiz.userText.replace(/\r?\n/g, ' | ')}\n` : '') +
+          `- Opsi Terfalsifikasi (P = 0, JANGAN DIPILIH): ${falsifiedStr}\n` +
+          `- Ruang Opsi Tersisa: ${effectiveOpts.map((o, i) => `(${String.fromCharCode(65 + i)}) ${o}`).join(' ; ')}\n` +
+          `- Instruksi Eksak: Evaluasi ulang opsi tersisa dari prinsip dasar dan langsung berikan jawaban paling akurat sesuai permintaan pengguna.`;
 
-      return {
-        isDiscreteChoice: true,
-        isQuizRevision: true,
-        isPostHocProjection: false,
-        isConceptualTaxonomy: false,
-        isSelfContainedDiscreteTurn: false,
-        isAnalyticalQuery: true,
-        imageCount,
-        optionCount: effectiveK,
-        uniformPrior,
-        maxEntropyBits,
-        temperature: calibratedTemp,
-        topP: calibratedTopP,
-        top_p: calibratedTopP,
-        presencePenalty: 0,
-        frequencyPenalty: 0,
-        candidateOptions: parentQuiz.candidateOptions,
-        remainingOptions: effectiveOpts,
-        falsifiedAnswer: parentQuiz.previousAnswer,
-        falsifiedAnswers: falsifiedList,
-        parentQuestionText: parentQuiz.userText || '',
-        reconstructedUserPrompt,
-        calibrationDirective
-      };
-    } else if (effectiveIsRevision) {
-      // Resilien Fallback untuk Revisi Kuis tanpa Format Opsi Standar / Soal Konversasional / Gambar
+        const calibrationDirective = `[KOREKSI BAYESIAN: Jawaban sebelumnya ("${falsifiedStr}") ditolak/salah. Evaluasi ulang opsi tersisa (${effectiveOpts.join(', ')}) dan langsung berikan jawaban pengganti yang benar tanpa meminta pengguna mengulang soal.]`;
+
+        return {
+          isDiscreteChoice: true,
+          isQuizRevision: true,
+          isMultiQuestion: false,
+          isMultiSelectQuestion: false,
+          isPostHocProjection: false,
+          isConceptualTaxonomy: false,
+          isSelfContainedDiscreteTurn: false,
+          isAnalyticalQuery: true,
+          imageCount,
+          optionCount: effectiveK,
+          uniformPrior,
+          maxEntropyBits,
+          temperature: calibratedTemp,
+          topP: calibratedTopP,
+          top_p: calibratedTopP,
+          presencePenalty: 0,
+          frequencyPenalty: 0,
+          candidateOptions: parentQuiz.candidateOptions,
+          remainingOptions: effectiveOpts,
+          falsifiedAnswer: parentQuiz.previousAnswer,
+          falsifiedAnswers: falsifiedList,
+          parentQuestionText: parentQuiz.userText || '',
+          reconstructedUserPrompt,
+          calibrationDirective
+        };
+      }
+
+      // Multi-soal, multi-pilih, atau fallback revisi / keluhan format
       const prevAnswerText = parentQuiz?.previousAnswer || 'Jawaban pada giliran sebelumnya';
       const falsifiedList = Array.isArray(parentQuiz?.falsifiedAnswers) && parentQuiz.falsifiedAnswers.length > 0
         ? parentQuiz.falsifiedAnswers
         : [prevAnswerText];
       const falsifiedStr = falsifiedList.join('; ');
-      const calibratedTemp = 0.12;
+      const calibratedTemp = 0.16;
       const calibratedTopP = 0.90;
+      const qIndexNote = parentQuestions.length >= 2
+        ? parentQuestions
+            .filter(q => q.indexedOptions.length >= 2)
+            .map(q => `Soal ${q.number}: ${q.indexedOptions.join(' | ')}`)
+            .join(' ; ')
+        : '';
 
-      const reconstructedUserPrompt = `${raw}\n\n[PROYEKSI RUANG KEADAAN REVISI (P(H_falsified) = 0)]:\n` +
-        (parentQuiz?.userText ? `- Soal Asli: ${parentQuiz.userText.replace(/\r?\n/g, ' | ')}\n` : '') +
-        `- Jawaban Terfalsifikasi (P = 0, JANGAN DIPILIH): ${falsifiedStr}\n` +
-        `- Instruksi Eksak: Evaluasi kembali soal pada riwayat di atas, eliminasi jawaban yang salah tersebut, dan langsung tuliskan 1 jawaban pengganti terbaik di baris pertama beserta alasan singkat (tanpa meminta pengguna mengirim ulang soal).`;
+      const reconstructedUserPrompt = `${raw}\n\n[PROYEKSI REVISI & KOREKSI SOAL]:\n` +
+        (parentQuiz?.userText ? `- Soal Asli:\n${parentQuiz.userText.slice(0, 2400)}\n` : '') +
+        (qIndexNote ? `- Pemetaan Opsi Per Soal (mulai dari A di tiap soal): ${qIndexNote}\n` : '') +
+        `- Instruksi Eksak: Terapkan koreksi pengguna ("${raw}") pada soal di atas. Untuk setiap nomor soal, reset huruf pilihan mulai dari A, B, C, D..., pilih seluruh opsi yang benar bila soal mengizinkan lebih dari satu pilihan, dan JANGAN pernah mengulang jawaban ngawur sebelumnya (mis. huruf E..Q yang tidak ada di opsi).`;
 
-      const calibrationDirective = `[KOREKSI BAYESIAN: Jawaban sebelumnya ("${falsifiedStr}") salah (P = 0). Evaluasi soal pada riwayat obrolan di atas dan langsung berikan satu jawaban revisi pengganti terbaik di baris pertama beserta alasan ringkas tanpa meminta pengguna mengulang soal.]`;
+      const calibrationDirective = `[KOREKSI EVALUASI ULANG]: Pengguna mengoreksi jawaban/format sebelumnya ("${raw}"). Evaluasi kembali setiap soal dari riwayat obrolan secara independen (huruf A, B, C, D selalu dimulai ulang di setiap nomor soal; jangan ragu memilih >1 opsi pada soal multi-pilih) dan langsung berikan jawaban yang tepat.`;
 
       return {
         isDiscreteChoice: true,
         isQuizRevision: true,
+        isMultiQuestion: parentQuestions.length >= 2,
+        isMultiSelectQuestion: parentMultiMeta.isMultiSelect,
         isPostHocProjection: false,
         isConceptualTaxonomy: false,
         isSelfContainedDiscreteTurn: false,
@@ -3250,7 +3390,7 @@
         top_p: calibratedTopP,
         presencePenalty: 0,
         frequencyPenalty: 0,
-        candidateOptions: parentQuiz?.candidateOptions || [],
+        candidateOptions: [],
         remainingOptions: [],
         falsifiedAnswer: prevAnswerText,
         falsifiedAnswers: falsifiedList,
@@ -3261,26 +3401,36 @@
     }
 
     // 0b. Deteksi Operator Proyeksi Anaphora Post-Hoc ("abcd sja", "hurufnya saja", "singkat saja", "jelaskan")
-    //     Mengikat operator pendek pengguna langsung ke pertanyaan & jawaban giliran sebelumnya (Delta_pos = 0)
-    //     sehingga AI tidak pernah lupa pada pertanyaan yang baru saja ditanyakan atau meminta pengguna mengirim ulang soal!
     const postHoc = isPostHocProjectionQuery(raw);
     if (postHoc) {
       const postHocParent = extractParentQuizContext(sessionObj, fallbackSessions);
       if (postHocParent && (postHocParent.userText || postHocParent.lastAsstMsg)) {
-        const hasOpts = Array.isArray(postHocParent.candidateOptions) && postHocParent.candidateOptions.length >= 2;
+        const parentStructured = postHocParent.userText ? extractStructuredQuizQuestions(postHocParent.userText) : [];
+        const hasMultiParent = parentStructured.length >= 2;
+        const hasOpts = !hasMultiParent && Array.isArray(postHocParent.candidateOptions) && postHocParent.candidateOptions.length >= 2;
         const chosenLettersStr = Array.isArray(postHocParent.chosenLetters) && postHocParent.chosenLetters.length > 0
           ? postHocParent.chosenLetters.join(', ')
           : '';
         let reconstructedUserPrompt = '';
         let calibrationDirective = '';
 
-        if (postHoc.type === 'index_letter' && hasOpts) {
+        if (postHoc.type === 'index_letter' && hasMultiParent) {
+          const perQMap = parentStructured
+            .filter(q => q.indexedOptions.length >= 2)
+            .map(q => `Soal ${q.number}: ${q.indexedOptions.join(' | ')}`)
+            .join('\n');
+          reconstructedUserPrompt = `${raw}\n\n[PROYEKSI FORMAT HURUF MULTI-SOAL]:\n` +
+            `- Soal Acuan:\n${postHocParent.userText.slice(0, 2400)}\n` +
+            (perQMap ? `- Pemetaan Indeks Per Soal (selalu reset dari A untuk tiap nomor soal):\n${perQMap}\n` : '') +
+            `- Instruksi Eksak: Sajikan jawaban huruf (A, B, C, D...) sesuai perintah "${raw}" dengan mereset huruf mulai dari A di setiap nomor soal.`;
+          calibrationDirective = `[PROYEKSI FORMAT MULTI-SOAL]: Ubah jawaban untuk setiap nomor soal ke huruf indeks (A, B, C, D... dimulai ulang dari A di setiap soal), hormati soal multi-pilih bila diminta memilih semua opsi yang benar.`;
+        } else if (postHoc.type === 'index_letter' && hasOpts) {
           reconstructedUserPrompt = `${raw}\n\n[PROYEKSI OPERATOR ANAPHORA PADA PERTANYAAN SEBELUMNYA (Δpos = 0)]:\n` +
             `- Pertanyaan Acuan: ${postHocParent.userText.replace(/\r?\n/g, ' | ')}\n` +
             `- Pemetaan Indeks Biiektif Opsi (φ: O -> {A, B, C, D}):\n${postHocParent.indexedOptions.map(o => '  ' + o).join('\n')}\n` +
             `- Opsi Terpilih dari Evaluasi Sebelumnya: ${chosenLettersStr || postHocParent.previousAnswer}\n` +
-            `- Instruksi Eksak: Terapkan perintah format pengguna ("${raw}") LANGSUNG pada Pertanyaan Acuan di atas sekarang juga. Tuliskan HANYA huruf indeks jawaban yang benar (${chosenLettersStr || 'huruf opsi yang tepat'}) secara langsung tanpa meminta pengguna mengirimkan ulang pertanyaannya.`;
-          calibrationDirective = `[PROYEKSI INDEKS BIJEKTIF: Pertanyaan acuan memiliki ${postHocParent.candidateOptions.length} opsi (${postHocParent.indexedOptions.join(' ; ')}). Jawaban terverifikasi = ${chosenLettersStr || postHocParent.previousAnswer}. Langsung tuliskan huruf indeks jawaban tersebut sekarang tanpa meminta soal dikirim ulang.]`;
+            `- Instruksi Eksak: Terapkan perintah format pengguna ("${raw}") LANGSUNG pada Pertanyaan Acuan di atas sekarang juga. Tuliskan huruf indeks jawaban yang benar sesuai urutan opsi tersebut.`;
+          calibrationDirective = `[PROYEKSI INDEKS BIJEKTIF: Pertanyaan acuan memiliki ${postHocParent.candidateOptions.length} opsi (${postHocParent.indexedOptions.join(' ; ')}). Terapkan format huruf "${raw}" pada jawaban yang benar tanpa meminta soal dikirim ulang.]`;
         } else {
           reconstructedUserPrompt = `${raw}\n\n[PROYEKSI OPERATOR ANAPHORA PADA PERTANYAAN SEBELUMNYA (Δpos = 0)]:\n` +
             (postHocParent.userText ? `- Pertanyaan Acuan: ${postHocParent.userText.replace(/\r?\n/g, ' | ')}\n` : '') +
@@ -3291,8 +3441,10 @@
 
         const effectiveK = hasOpts ? postHocParent.candidateOptions.length : 4;
         return {
-          isDiscreteChoice: hasOpts,
+          isDiscreteChoice: hasOpts || hasMultiParent,
           isQuizRevision: false,
+          isMultiQuestion: hasMultiParent,
+          isMultiSelectQuestion: hasMultiParent && parentStructured.some(q => q.isMultiSelect),
           isPostHocProjection: true,
           postHocType: postHoc.type,
           isConceptualTaxonomy: false,
@@ -3410,23 +3562,27 @@
     const uniformPrior = Number((1 / effectiveK).toFixed(4));
     const maxEntropyBits = Number(Math.log2(effectiveK).toFixed(4));
 
-    // T = 0.15 pada kuis pilihan ganda, T = 0.18 pada penalaran analitis/sains/taksonomi relasional formal
-    const calibratedTemp = isDiscreteChoice ? 0.15 : ((isConceptualTaxonomy || isAnalyticalQuery) ? 0.18 : 0.45);
+    // T = 0.18 untuk kuis pilihan ganda & penalaran analitis (hindari suhu terlalu rendah agar reasoning tetap tajam)
+    const calibratedTemp = (isDiscreteChoice || isConceptualTaxonomy || isAnalyticalQuery) ? 0.18 : 0.45;
     const calibratedTopP = (isDiscreteChoice || isConceptualTaxonomy || isAnalyticalQuery) ? 0.90 : 0.92;
 
     const multiImageNote = imageCount > 1
       ? ` Evaluasi ${imageCount} gambar terlampir secara berurutan (1 s/d ${imageCount}).`
       : '';
 
-    const extractedOpts = isDiscreteChoice ? extractCandidateOptionsFromTextBlock(raw, false) : [];
+    const structuredQuestions = isDiscreteChoice ? extractStructuredQuizQuestions(raw) : [];
+    const isMultiQuestion = structuredQuestions.length >= 2;
+    const extractedOpts = (!isMultiQuestion && isDiscreteChoice) ? extractCandidateOptionsFromTextBlock(raw, false) : [];
     const indexedOpts = extractedOpts.map((opt, idx) => {
       const cleanOpt = opt.replace(/^(?:\(?[A-Fa-f]\)\s+|[A-Fa-f][.)]\s+|\([1-6]\)\s+|[1-6][.)]\s+)/, '').trim();
       return `${String.fromCharCode(65 + idx)}. ${cleanOpt}`;
     });
-    const isMultiSelectQuestion = /\b(?:select|choose|pilih(?:lah)?)\s+(?:the\s+)?(?:all|two|three|four|2|3|4|dua|tiga|empat|semua)\b/i.test(raw);
+    const multiMeta = detectMultiSelectMeta(raw);
+    const isMultiSelectQuestion = multiMeta.isMultiSelect || (isMultiQuestion && structuredQuestions.some(q => q.isMultiSelect));
 
-    // Cek apakah di dalam riwayat sesi ini pengguna pernah meminta format huruf saja ("abcd sja")
-    let hasSessionLetterPreference = Boolean(options && options.preferLetterOnly);
+    // Deteksi permintaan format huruf ("abcd") hanya dari prompt AKTIF atau preferensi sesi INI (tanpa bocor lintas-sesi)
+    const hasExplicitLetterPrompt = /\b(?:abcd(?:e)?|huruf(?:nya)?\s+(?:saja|aja)|abjad(?:nya)?\s+(?:saja|aja)|format\s+abcd)\b/i.test(raw);
+    let hasSessionLetterPreference = hasExplicitLetterPrompt || Boolean(options && options.preferLetterOnly);
     if (!hasSessionLetterPreference && sessionObj) {
       const histMsgs = Array.isArray(sessionObj?.messages) ? sessionObj.messages : (Array.isArray(sessionObj) ? sessionObj : []);
       hasSessionLetterPreference = histMsgs.some(m => m && m.role === 'user' && isPostHocProjectionQuery(m.content || '')?.type === 'index_letter');
@@ -3441,24 +3597,41 @@
 
     let calibrationDirective = '';
     if (isDiscreteChoice) {
-      const targetSelectionClause = isMultiSelectQuestion
-        ? `Tetapkan TEPAT ${errorAversion.targetK === 99 ? 'seluruh' : errorAversion.targetK} opsi kanonik yang memenuhi syarat secara serentak.`
-        : 'Tetapkan tepat satu kunci jawaban kanonik yang paling akurat secara tegas tanpa meragukan desain soal.';
-      const indexMapClause = indexedOpts.length >= 2
+      let targetSelectionClause = '';
+      if (isMultiQuestion) {
+        const perQSummary = structuredQuestions
+          .filter(q => q.indexedOptions.length >= 2 && q.indexedOptions.length <= 8)
+          .map(q => `Soal ${q.number}${q.isMultiSelect ? ' [Multi-Pilih]' : ''}: ${q.indexedOptions.join(' | ')}`)
+          .join(' ; ');
+        targetSelectionClause =
+          'Evaluasi SETIAP nomor soal (1, 2, ...) secara terpisah dan mandiri. ' +
+          'WAJIB: Untuk setiap nomor soal, mulai ulang label huruf pilihan dari A, B, C, D, ... secara terpisah (JANGAN melanjutkan huruf dari soal sebelumnya seperti E/F/G/H atau M/N/O/P/Q, dan JANGAN melabeli paragraf bacaan sebagai opsi). ' +
+          (isMultiSelectQuestion
+            ? 'Jika suatu soal mengizinkan memilih semua opsi yang benar atau lebih dari satu jawaban, pilih SEMUA opsi yang memenuhi syarat!'
+            : 'Pilih opsi terbaik untuk setiap nomor soal.') +
+          (perQSummary ? ` Pemetaan opsi per soal: ${perQSummary}.` : '');
+      } else {
+        targetSelectionClause = isMultiSelectQuestion
+          ? `Soal ini mengizinkan multi-pilihan: pilih SEMUA opsi yang memenuhi syarat (${errorAversion.targetK === 99 ? 'bisa lebih dari 1 opsi' : `tepat ${errorAversion.targetK} opsi`}) secara akurat.`
+          : 'Pilih tepat satu jawaban terbaik yang paling akurat secara konseptual.';
+      }
+      const indexMapClause = (!isMultiQuestion && indexedOpts.length >= 2)
         ? ` Pemetaan indeks opsi: ${indexedOpts.join(' | ')}.`
         : '';
       const letterPrefClause = hasSessionLetterPreference
-        ? ' Sesuai preferensi format pengguna ("abcd saja"), tuliskan hanya huruf indeks jawaban yang benar (misal: A, B, D).'
+        ? ' Pengguna meminta format huruf abjad (misal: 1. A, 2. C atau 1. A, B) tanpa mengarang huruf di luar jumlah opsi soal tersebut.'
         : '';
-      calibrationDirective = `${errorAversion.mathematicalFearDirective}\n\n[KALIBRASI KEPUTUSAN BAYESIAN — P_0(H_i) = ${uniformPrior}, H_0 = ${maxEntropyBits} bit]: Evaluasi setiap opsi secara independen sesuai polaritas operator soal (positif vs negasi/kecuali) serta opsi komposit ("Semua benar/salah" / "All/None of the above"). ${targetSelectionClause}${indexMapClause}${letterPrefClause}${multiImageNote}`;
+      calibrationDirective = `${errorAversion.mathematicalFearDirective}\n\n[KALIBRASI EVALUASI SOAL — ${isMultiQuestion ? `${structuredQuestions.length} Soal Terstruktur` : `${effectiveK} Opsi`}]: Evaluasi setiap opsi secara independen dari fakta & konteks premis, perhatikan kata negasi ("NOT"/"KECUALI") serta opsi komposit ("All/None of the above"). ${targetSelectionClause}${indexMapClause}${letterPrefClause}${multiImageNote}`;
     }
 
-    const fearQuenchedTemp = (errorAversion.fearIndex >= 0.35 && isDiscreteChoice) ? 0.08 : calibratedTemp;
-    const fearQuenchedTopP = (errorAversion.fearIndex >= 0.35 && isDiscreteChoice) ? 0.88 : calibratedTopP;
+    const fearQuenchedTemp = (errorAversion.fearIndex >= 0.35 && isDiscreteChoice) ? 0.15 : calibratedTemp;
+    const fearQuenchedTopP = (errorAversion.fearIndex >= 0.35 && isDiscreteChoice) ? 0.90 : calibratedTopP;
 
     return {
       isDiscreteChoice,
       isQuizRevision: false,
+      isMultiQuestion,
+      structuredQuestions,
       isPostHocProjection: false,
       isMultiSelectQuestion,
       preferLetterOnly: hasSessionLetterPreference,
@@ -3485,15 +3658,13 @@
 
   function computeOptimalSamplingTemperature(recencyProfile, hasGroundedEvidence = false, decisionProfile = null) {
     if (decisionProfile && decisionProfile.errorAversion && decisionProfile.errorAversion.fearIndex >= 0.35 && decisionProfile.isDiscreteChoice) {
-      const fi = decisionProfile.errorAversion.fearIndex;
-      const dampedTemp = Math.max(0.06, Number((0.15 * (1.0 - 0.55 * fi)).toFixed(2)));
-      return { temperature: dampedTemp, top_p: 0.88, topP: 0.88, fearDamped: true };
+      return { temperature: 0.15, top_p: 0.90, topP: 0.90, fearDamped: true };
     }
     if (decisionProfile && decisionProfile.isConceptualTaxonomy) {
       return { temperature: 0.18, top_p: 0.90, topP: 0.90 };
     }
     if (decisionProfile && decisionProfile.isDiscreteChoice) {
-      return { temperature: 0.15, top_p: 0.90, topP: 0.90 };
+      return { temperature: 0.18, top_p: 0.90, topP: 0.90 };
     }
     if (hasGroundedEvidence) {
       return { temperature: 0.25, top_p: 0.88, topP: 0.88 };
@@ -3976,7 +4147,7 @@
     if (hasTemporal) return false;
 
     // Pengecualian mutlak: tugas rekayasa perangkat lunak, CLI/terminal, file I/O, diagnostik jaringan lokal, atau tool calling
-    const isCodingOrToolTask = /\b(?:write_file|read_file|run_terminal|run_command|manage_task|edit_file|list_dir|grep_search|file_editor|patch_file|list_files|bash|terminal|powershell|cmd|shell|sandbox|sandbox_sessions|create_subagent|dispatch_tasks|wait_and_collect|z21_document_builder|execute_python_code|search_web|browse_web_page|python3?|node(?:\.js)?|javascript|typescript|golang|rust|html|css|react|skrip|script|kode|coding|program|parser|berkas|folder|folders?|files?|direktori|downloads?|unduhan|documents?|desktop|pictures?|videos?|music|daemon|background|proses|pid|stdout|stderr|exit_code|unit\s*test|pengujian|website|aplikasi|endpoint|localhost|ipconfig|ifconfig|netsh|netstat|speedtest|ssid|lan|wlan|ajringan|tasklist|systeminfo|mengedoit|mengedit|menambhakan|elihat)\b|\bterhubung\s+ke\s+jaringan\b|(?:gunakan|pakai|lewat|melalui)\s+terminal|(?:^|[\s"'`(])[a-z0-9_.-]+\.(?:js|mjs|cjs|py|ts|jsx|tsx|json|html|css|md|txt|csv|xlsx|pdf|docx|sh|ps1)\b/i.test(raw);
+    const isCodingOrToolTask = /\b(?:write_file|read_file|select_lines|ptc_run_code|run_terminal|run_command|manage_task|edit_file|list_dir|grep_search|file_editor|patch_file|list_files|bash|terminal|powershell|cmd|shell|sandbox|sandbox_sessions|create_subagent|dispatch_tasks|wait_and_collect|z21_document_builder|execute_python_code|search_web|browse_web_page|python3?|node(?:\.js)?|javascript|typescript|golang|rust|html|css|react|skrip|script|kode|coding|program|parser|berkas|folder|folders?|files?|direktori|downloads?|unduhan|documents?|desktop|pictures?|videos?|music|daemon|background|proses|pid|stdout|stderr|exit_code|unit\s*test|pengujian|website|aplikasi|endpoint|localhost|ipconfig|ifconfig|netsh|netstat|speedtest|ssid|lan|wlan|ajringan|tasklist|systeminfo|mengedoit|mengedit|menambhakan|elihat)\b|\bterhubung\s+ke\s+jaringan\b|(?:gunakan|pakai|lewat|melalui)\s+terminal|(?:^|[\s"'`(])[a-z0-9_.-]+\.(?:js|mjs|cjs|py|ts|jsx|tsx|json|html|css|md|txt|csv|xlsx|pdf|docx|sh|ps1)\b/i.test(raw);
     if (isCodingOrToolTask) return false;
 
     // Kriteria 1: Himpunan istilah konsep diskrit baris-demi-baris (2-8 baris konsep pendek)
@@ -4733,6 +4904,8 @@
     stripInjectedSystemTagsFromUserText,
     isRevisionQuery,
     isPostHocProjectionQuery,
+    detectMultiSelectMeta,
+    extractStructuredQuizQuestions,
     extractCandidateOptionsFromTextBlock,
     identifyChosenOptionsInAssistantTurn,
     extractParentQuizContext,
