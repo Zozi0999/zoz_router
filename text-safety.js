@@ -2080,6 +2080,63 @@
     return out;
   }
 
+  function detectCardinalityRevisionCue(text) {
+    if (!text || typeof text !== 'string') return null;
+    const clean = stripInjectedSystemTagsFromUserText(text);
+    if (!clean || clean.length > 140) return null;
+    const lines = clean.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    if (lines.length >= 3) return null;
+    const optionLineCount = lines.filter(l => /^(?:\(?[A-Fa-f]\)|[A-Fa-f][.)]\s+)/.test(l)).length;
+    if (optionLineCount >= 2) return null;
+    const lower = clean.toLowerCase();
+    if (/\?/.test(lower) && lower.split(/\s+/).filter(Boolean).length >= 5) return null;
+    if (/\b(?:terminal|powershell|cmd|bash|shell|sandbox|run_command|run_terminal|write_file|read_file|edit_file|list_dir|grep_search|ptc_run_code|jaringan|ajringan|wifi|wi-?fi|ssid|kecepatan|speedtest|internet|lokal|local|lan\b|wlan\b|router|gateway|server|cloudflare|cloundflare|root|ipconfig|ifconfig|netsh|netstat|ping|port|proses|cpu|ram|gpu|disk|baterai|kode|coding|script|skrip|berkas|file|folder|direktori|website|aplikasi|python|node|git)\b/i.test(lower)) {
+      return null;
+    }
+
+    const numMatch = clean.match(/(?:nomor|no\.?|soal|pertanyaan|question|#)\s*(\d{1,2})\b/i);
+    const targetQuestionNumber = numMatch ? parseInt(numMatch[1], 10) : null;
+
+    const exactKMatch = clean.match(/\b(?:pilih(?:lah)?|harus|tepat|pick|select|choose)\s+(?:tepat\s+)?(dua|tiga|empat|2|3|4|two|three|four)\b/i);
+    if (exactKMatch) {
+      let k = 2;
+      if (/^(?:tiga|three|3)$/i.test(exactKMatch[1])) k = 3;
+      else if (/^(?:empat|four|4)$/i.test(exactKMatch[1])) k = 4;
+      return {
+        isCardinalityRevision: true,
+        targetQuestionNumber,
+        minK: k,
+        maxK: k,
+        mode: 'exact_k',
+        raw: clean
+      };
+    }
+
+    if (/\b(?:cuma|hanya|tepat|only)\s+(?:satu|1|one)\b|\bsingle\s+(?:choice|answer|option)\b|\bradio\b/i.test(lower)) {
+      return {
+        isCardinalityRevision: true,
+        targetQuestionNumber,
+        minK: 1,
+        maxK: 1,
+        mode: 'single',
+        raw: clean
+      };
+    }
+
+    if (/\b(?:lebih\s+dari\s+(?:satu|1)|tidak\s+boleh\s+kurang\s+dari\s+(?:satu|1)|harus\s+lebih\s+dari|bukan\s+(?:cuma|hanya)\s+(?:satu|1)|minimal\s+(?:dua|2)|multi[- ]?select|multiple\s+(?:choice|answers?|options?|select(?:ion)?)|select\s+all|checkbox|kotak\s+centang|pilihan\s+ganda(?:\s+(?:kompleks|majemuk|lebih\s+dari))?)\b/i.test(lower)) {
+      return {
+        isCardinalityRevision: true,
+        targetQuestionNumber,
+        minK: 2,
+        maxK: 99,
+        mode: 'multi',
+        raw: clean
+      };
+    }
+
+    return null;
+  }
+
   function isRevisionQuery(text) {
     if (!text || typeof text !== 'string') return false;
     const clean = stripInjectedSystemTagsFromUserText(text);
@@ -2109,6 +2166,7 @@
     if (QUIZ_REVISION_PHRASE_REGEX.test(clean)) return true;
     if (QUIZ_COMPLAINT_OR_CARDINALITY_REGEX.test(clean)) return true;
     if (LMS_QUIZ_FEEDBACK_REGEX.test(clean)) return true;
+    if (detectCardinalityRevisionCue(clean)) return true;
 
     const hasErrorToken = /\b(?:salah+|slh|keliru|bukan|salahnya|salahk?an|wrong|incorrect|false|err|error)\b|not\s+(?:that|this|the\s+one|right|correct)/i.test(lower);
     const hasChangeToken = /\b(?:gant+i+|ubah+|tukar+|pili+h+|coba+|cari+|gnti|plh|change|switch|replace|retry|another|next|alternative|alternatif|try)\b/i.test(lower);
@@ -2152,6 +2210,172 @@
       return { isMultiSelect: true, targetK: 99 };
     }
     return { isMultiSelect: false, targetK: 1 };
+  }
+
+  const CARDINALITY_STOPWORDS = new Set([
+    'the', 'and', 'for', 'that', 'with', 'from', 'this', 'are', 'you', 'your',
+    'have', 'will', 'can', 'not', 'out', 'like',
+    'dan', 'yang', 'untuk', 'dari', 'pada', 'dengan', 'atau', 'ini', 'itu',
+    'adalah', 'dalam', 'akan'
+  ]);
+
+  function extractPrefixGrammaticalClass(firstWord) {
+    const w = String(firstWord || '').toLowerCase().replace(/^[^a-z]+|[^a-z-]+$/g, '');
+    if (!w) return '';
+    if (/^(?:to|it|by|for|that|they|the|untuk|agar|dapat)$/.test(w)) return w;
+    if (/^(?:men|mem|meng|meny|ber)/.test(w)) return 'prefix_id_verb';
+    if (w.length >= 5 && w.endsWith('ing')) return 'suffix_ing';
+    return w;
+  }
+
+  function computeOptionCardinalityProfile(stemText, options = []) {
+    const stem = String(stemText || '').trim();
+    const rawOpts = Array.isArray(options) ? options : [];
+    const cleanOpts = rawOpts
+      .map(o => String(o || '').replace(/^(?:\(?[A-Fa-f]\)\s+|[A-Fa-f][.)]\s+|\([1-6]\)\s+|[1-6][.)]\s+)/, '').trim())
+      .filter(Boolean);
+
+    const explicitMeta = detectMultiSelectMeta(stem);
+    if (explicitMeta.isMultiSelect) {
+      return {
+        mode: 'explicit_multi',
+        targetK: explicitMeta.targetK,
+        latentMultiProb: 1.0,
+        logit: 10.0,
+        isMultiSelectCandidate: true,
+        isStrictlySingle: false,
+        features: { explicitMulti: 1 }
+      };
+    }
+
+    const explicitSingle = /\b(?:select\s+one|choose\s+one|pick\s+one|only\s+one|single\s+(?:best|correct|answer|option)|which\s+one\b|the\s+(?:best|most\s+effective|most\s+likely|most\s+accurate|primary|main|single|only)\b|how\s+many\b|how\s+much\b|what\s+is\s+the\s+(?:value|number|count|result|output|total|probability|sum|length|size|best|main|primary)\b|true\s+or\s+false|pilih\s+(?:satu|1)|hanya\s+satu|tepat\s+satu|paling\s+(?:tepat|benar|efektif|utama|sesuai)|berapa\s+(?:banyak|jumlah|nilai|hasil|total)\b|benar\s+atau\s+salah)\b/i.test(stem);
+    const hasCompositeOption = cleanOpts.some(o => /\b(?:all\s+of\s+the\s+above|none\s+of\s+the\s+above|both\s+[a-d]\s+and\s+[a-d]|semua\s+(?:jawaban|pernyataan|pilihan)\s+(?:di\s+atas\s+)?(?:benar|salah))\b/i.test(o));
+
+    let scalarMutexCount = 0;
+    for (const o of cleanOpts) {
+      if (
+        /^(?=.*\d)[\s$€£¥%+\-*/^=<>().,\d]+(?:\s*(?:words?|tokens?|bits?|bytes?|ms|s|kg|m|%|x))?$/i.test(o) ||
+        /^(?:true|false|benar|salah|yes|no|ya|tidak|always|never|increase|decrease|higher|lower|positive|negative)[.!]?$/i.test(o) ||
+        /^(?:19|20)\d{2}$/.test(o)
+      ) {
+        scalarMutexCount++;
+      }
+    }
+    const scalarMutexRatio = cleanOpts.length > 0 ? (scalarMutexCount / cleanOpts.length) : 0;
+
+    if (explicitSingle || hasCompositeOption || scalarMutexRatio >= 0.75 || cleanOpts.length < 2) {
+      return {
+        mode: 'strict_single',
+        targetK: 1,
+        latentMultiProb: 0.0,
+        logit: -10.0,
+        isMultiSelectCandidate: false,
+        isStrictlySingle: true,
+        features: {
+          explicitSingle: explicitSingle ? 1 : 0,
+          hasCompositeOption: hasCompositeOption ? 1 : 0,
+          scalarMutexRatio: Number(scalarMutexRatio.toFixed(4))
+        }
+      };
+    }
+
+    // Continuous structural features over (stem, cleanOpts)
+    let totalWords = 0;
+    const optWordArrays = cleanOpts.map(o => {
+      const words = o.split(/\s+/).filter(Boolean);
+      totalWords += words.length;
+      return words;
+    });
+    const meanWordCount = cleanOpts.length > 0 ? (totalWords / cleanOpts.length) : 0;
+
+    const longOpts = optWordArrays.filter(ws => ws.length >= 4);
+    let prefixParallelism = 0;
+    if (longOpts.length >= 2) {
+      const bucketCounts = new Map();
+      for (const ws of longOpts) {
+        const cls = extractPrefixGrammaticalClass(ws[0]);
+        if (cls) {
+          bucketCounts.set(cls, (bucketCounts.get(cls) || 0) + 1);
+        }
+      }
+      let maxBucketCount = 0;
+      for (const cnt of bucketCounts.values()) {
+        if (cnt > maxBucketCount) maxBucketCount = cnt;
+      }
+      prefixParallelism = maxBucketCount / cleanOpts.length;
+    }
+
+    const optTokenSets = cleanOpts.map(o => {
+      const tokens = o.toLowerCase().replace(/[^a-z0-9\s-]/g, ' ').split(/\s+/)
+        .filter(t => t.length >= 3 && !CARDINALITY_STOPWORDS.has(t));
+      return new Set(tokens);
+    });
+    let jaccardSum = 0;
+    let pairCount = 0;
+    for (let i = 0; i < optTokenSets.length; i++) {
+      for (let j = i + 1; j < optTokenSets.length; j++) {
+        const a = optTokenSets[i];
+        const b = optTokenSets[j];
+        let inter = 0;
+        for (const t of a) {
+          if (b.has(t)) inter++;
+        }
+        const union = a.size + b.size - inter;
+        jaccardSum += union > 0 ? (inter / union) : 0;
+        pairCount++;
+      }
+    }
+    const meanPairwiseJaccard = pairCount > 0 ? (jaccardSum / pairCount) : 0;
+
+    const pluralCompoundScore = (
+      /\b(?:reasons|purposes|benefits|advantages|risks|factors|features|characteristics|elements|values|principles|steps|ways|methods|techniques|statements|options|issues|challenges|limitations|alasan|tujuan|manfaat|faktor|prinsip|langkah|pernyataan)\b/i.test(stem) ||
+      /\b(?:which\s+.*\bare\b|what\s+are\b)/i.test(stem) ||
+      /\b(?:preprocess|clean|prepare|review|analyze|evaluate|identify|filter|verify|collect|train|test|validate|monitor|design|implement)\s+and\s+(?:preprocess|clean|prepare|review|analyze|evaluate|identify|filter|verify|collect|train|test|validate|monitor|design|implement)\b/i.test(stem) ||
+      /\bwhy\s+(?:do|should|would|is\s+it\s+important\s+to)\b|\bmengapa\s+(?:kita|anda|perlu)\b/i.test(stem)
+    ) ? 1 : 0;
+
+    const singularStemScore = (
+      /\b(?:which\s+(?:type|kind|stage|phase|step|category|interface|limitation|challenge|risk|attack|concept|term|principle|method|technique|approach|algorithm|model|metric|layer|role|value|option|statement|answer)\s+(?:of\b|is\b|does\b|best\b|most\b|depicts?\b|represents?\b|describes?\b|applies\b)|what\s+(?:is\s+the|type\s+of|kind\s+of|stage\s+of)\b|is\s+depicted\b|is\s+represented\b|is\s+an\s+example\s+of\b|manakah\s+(?:jenis|tahap|kategori|antarmuka|risiko|konsep|istilah|prinsip|metode|teknik|pendekatan|pernyataan|opsi|pilihan)\s+yang\b|termasuk\s+(?:dalam\s+)?kategori\b)/i.test(stem)
+    ) ? 1 : 0;
+
+    const z = -1.1
+      + (meanWordCount >= 6 ? 1.6 : 0)
+      + (1.1 * prefixParallelism)
+      + (meanPairwiseJaccard <= 0.30 ? (meanWordCount >= 5 ? 0.8 : 0.4) : 0)
+      + (1.3 * pluralCompoundScore)
+      - (2.4 * singularStemScore)
+      - (4.0 * scalarMutexRatio);
+    const latentMultiProb = Number((1 / (1 + Math.exp(-z))).toFixed(4));
+    const features = {
+      meanWordCount: Number(meanWordCount.toFixed(4)),
+      prefixParallelism: Number(prefixParallelism.toFixed(4)),
+      meanPairwiseJaccard: Number(meanPairwiseJaccard.toFixed(4)),
+      pluralCompoundScore,
+      singularStemScore,
+      scalarMutexRatio: Number(scalarMutexRatio.toFixed(4))
+    };
+
+    if (latentMultiProb >= 0.60) {
+      return {
+        mode: 'latent_multi_bernoulli',
+        targetK: 99,
+        latentMultiProb,
+        logit: Number(z.toFixed(4)),
+        isMultiSelectCandidate: true,
+        isStrictlySingle: false,
+        features
+      };
+    }
+
+    return {
+      mode: 'strict_single',
+      targetK: 1,
+      latentMultiProb,
+      logit: Number(z.toFixed(4)),
+      isMultiSelectCandidate: false,
+      isStrictlySingle: true,
+      features
+    };
   }
 
   function isLikelyNarrativeProseLine(line) {
@@ -2237,13 +2461,19 @@
       const cleanOpts = candidateOpts.map(o => o.replace(/^(?:\(?[A-Fa-f]\)\s+|[A-Fa-f][.)]\s+)/, '').trim()).filter(Boolean);
       const indexedOptions = cleanOpts.map((co, idx) => `${String.fromCharCode(65 + idx)}. ${co}`);
       const qMeta = detectMultiSelectMeta(rawBlockText);
+      const qStem = stemLines.join(' ').trim();
+      const cardinalityProfile = computeOptionCardinalityProfile(rawBlockText, cleanOpts);
       questions.push({
         number: rawMatches[q].number,
-        stem: stemLines.join(' ').trim(),
+        stem: qStem,
         options: cleanOpts,
         indexedOptions,
         isMultiSelect: qMeta.isMultiSelect,
-        targetK: qMeta.targetK
+        targetK: qMeta.targetK,
+        cardinalityProfile,
+        cardinalityMode: cardinalityProfile.mode,
+        latentMultiProb: cardinalityProfile.latentMultiProb,
+        isLatentMultiCandidate: cardinalityProfile.mode === 'latent_multi_bernoulli'
       });
     }
     return questions;
@@ -2525,14 +2755,31 @@
     }
     if (lastAsstIdx === -1 || !lastAsstMsg) return null;
 
-    // Cari giliran pengguna induk (soal asli) maksimal 6 pesan ke belakang agar prompt lama di sesi panjang tidak bocor
+    // Cari giliran pengguna induk (soal asli) maksimal 10 pesan ke belakang agar prompt lama di sesi panjang tidak bocor
     let parentUserMsg = null;
     let parentUserIdx = -1;
     let candidateOptions = [];
-    for (let i = lastAsstIdx - 1; i >= Math.max(0, lastAsstIdx - 6); i--) {
+    let structuredQuestions = [];
+    let carriedTargetQuestionNumber = null;
+    for (let i = lastAsstIdx - 1; i >= Math.max(0, lastAsstIdx - 10); i--) {
       if (rawList[i] && rawList[i].role === 'user' && rawList[i].content) {
         const uText = stripInjectedSystemTagsFromUserText(String(rawList[i].content || ''));
-        if (!uText || isRevisionQuery(uText) || isPostHocProjectionQuery(uText)) continue;
+        if (!uText) continue;
+        if (isRevisionQuery(uText) || isPostHocProjectionQuery(uText)) {
+          const revCue = detectCardinalityRevisionCue(uText);
+          if (!carriedTargetQuestionNumber && revCue && revCue.targetQuestionNumber) {
+            carriedTargetQuestionNumber = revCue.targetQuestionNumber;
+          }
+          continue;
+        }
+        const sQs = extractStructuredQuizQuestions(uText);
+        if (sQs.length >= 2) {
+          parentUserMsg = rawList[i];
+          parentUserIdx = i;
+          candidateOptions = [];
+          structuredQuestions = sQs;
+          break;
+        }
         const opts = extractCandidateOptionsFromTextBlock(uText, false);
         if (opts.length >= 2) {
           parentUserMsg = rawList[i];
@@ -2549,7 +2796,7 @@
     }
 
     // Jika soal asli berupa gambar atau opsi belum terekstrak dari teks user, ekstrak dari pesan asisten
-    if (candidateOptions.length < 2) {
+    if (candidateOptions.length < 2 && structuredQuestions.length < 2) {
       const startScanIdx = parentUserIdx !== -1 ? parentUserIdx + 1 : lastAsstIdx;
       for (let j = startScanIdx; j <= lastAsstIdx; j++) {
         if (rawList[j] && rawList[j].role === 'assistant' && !rawList[j].isEmptyFallback && rawList[j].content) {
@@ -2591,6 +2838,8 @@
       lastAsstIdx,
       candidateOptions,
       indexedOptions,
+      structuredQuestions,
+      carriedTargetQuestionNumber,
       chosenOptions: multiSelection.chosenOptions,
       chosenLetters: multiSelection.chosenLetters,
       previousAnswer: prevChosenLabel,
@@ -3031,10 +3280,15 @@
     if (!raw) return { fearIndex: 0, fearPct: 0, lossLinexParam: 15.0, mathematicalFearDirective: '' };
     const lower = raw.toLowerCase();
 
-    // 1. Deteksi Kardinalitas & Multi-Select (|Y| = k)
+    // 1. Deteksi Kardinalitas & Multi-Select (|Y| = k) + Profil Bernoulli Laten
     const multiMeta = detectMultiSelectMeta(raw);
     const isMultiSelect = multiMeta.isMultiSelect;
     const targetK = multiMeta.targetK;
+    const resolvedCardinality = options.cardinalityProfile ||
+      ((Array.isArray(options.candidateOptions) && options.candidateOptions.length >= 2)
+        ? computeOptionCardinalityProfile(raw, options.candidateOptions)
+        : null);
+    const hasLatentMulti = Boolean(options.hasLatentMultiQuestion || (resolvedCardinality && resolvedCardinality.mode === 'latent_multi_bernoulli'));
 
     // 2. Deteksi Polaritas Operator Soal P_op ∈ {+1, -1} (Negasi / Kecuali / Bukan)
     const isNegativePolarity = /\b(?:not|never|except|without|tidak|bukan|kecuali|bukanlah|salah\s+satu\s+yang\s+bukan|tidak\s+termasuk)\b/i.test(lower);
@@ -3158,9 +3412,14 @@
       stageRules.push('- AKSIOMA KEPUTUSAN SADAR & PERIZINAN: Mengizinkan akses satu fitur (misal mikrofon) dan secara selektif memblokir akses fitur lain (foto & kontak) = Consent and permissions (v(Consent and permissions) = 1).');
     }
 
-    const multiRule = isMultiSelect
-      ? `- KARDINALITAS TARGET: Pilih SEMUA opsi yang benar sesuai syarat soal (${targetK === 99 ? 'bisa lebih dari 1 opsi' : `tepat ${targetK} opsi`}). JANGAN terpaku memilih hanya 1 opsi jika beberapa opsi benar!`
-      : '- KARDINALITAS TARGET: Pilih opsi terbaik yang paling akurat sesuai premis soal (atau cek apakah ada soal bernomor yang bersifat multi-pilih).';
+    let multiRule = '- KARDINALITAS TARGET: Pilih opsi terbaik yang paling akurat sesuai premis soal (atau cek apakah ada soal bernomor yang bersifat multi-pilih).';
+    if (isMultiSelect) {
+      multiRule = `- KARDINALITAS TARGET: Pilih SEMUA opsi yang benar sesuai syarat soal (${targetK === 99 ? 'bisa lebih dari 1 opsi' : `tepat ${targetK} opsi`}). JANGAN terpaku memilih hanya 1 opsi jika beberapa opsi benar!`;
+    } else if (hasLatentMulti) {
+      multiRule = '- KARDINALITAS BERNOULLI INDEPENDEN: Evaluasi setiap opsi O_i secara independen sebagai proposisi v_i ∈ {0,1} (ambang p_i > 0.5). Pilih SEMUA opsi yang benar & saling kompatibel (S* = {i : v_i = 1}); JANGAN membuang opsi benar hanya agar tersisa 1 jawaban (jika hanya 1 yang benar, pilih 1).';
+    } else if (resolvedCardinality && resolvedCardinality.mode === 'strict_single') {
+      multiRule = '- KARDINALITAS EKSKLUSIF TUNGGAL (||v||_1 = 1): Opsi saling meniadakan; pilih tepat 1 opsi paling akurat.';
+    }
 
     const polarityRule = isNegativePolarity
       ? '- POLARITAS NEGASI / KECUALI / NOT: Perhatikan kata negasi ("NOT", "KECUALI", "BUKAN") dan cari opsi yang merupakan pengecualian atau tidak memenuhi kriteria.'
@@ -3178,6 +3437,8 @@
       fearPct,
       lossLinexParam,
       isMultiSelect,
+      hasLatentMulti,
+      cardinalityProfile: resolvedCardinality,
       targetK,
       polarity,
       detectedStage,
@@ -3290,9 +3551,14 @@
     const parentQuiz = effectiveIsRevision ? extractParentQuizContext(sessionObj, fallbackSessions) : null;
 
     if (effectiveIsRevision) {
-      const parentQuestions = parentQuiz?.userText ? extractStructuredQuizQuestions(parentQuiz.userText) : [];
+      const parentQuestions = (Array.isArray(parentQuiz?.structuredQuestions) && parentQuiz.structuredQuestions.length >= 2)
+        ? parentQuiz.structuredQuestions
+        : (parentQuiz?.userText ? extractStructuredQuizQuestions(parentQuiz.userText) : []);
       const parentMultiMeta = detectMultiSelectMeta(`${raw}\n${parentQuiz?.userText || ''}`);
-      const isMultiQuestionRev = parentQuestions.length >= 2 || parentMultiMeta.isMultiSelect;
+      const cardRev = detectCardinalityRevisionCue(raw);
+      const targetQNum = (cardRev && cardRev.targetQuestionNumber) || (parentQuiz && parentQuiz.carriedTargetQuestionNumber) || null;
+      const isCardinalityExpansion = Boolean(cardRev && (cardRev.mode === 'multi' || cardRev.mode === 'exact_k'));
+      const isMultiQuestionRev = parentQuestions.length >= 2 || parentMultiMeta.isMultiSelect || isCardinalityExpansion;
 
       if (!isMultiQuestionRev && parentQuiz && parentQuiz.candidateOptions.length >= 2) {
         const falsifiedList = Array.isArray(parentQuiz.falsifiedAnswers) && parentQuiz.falsifiedAnswers.length > 0
@@ -3327,6 +3593,8 @@
           isQuizRevision: true,
           isMultiQuestion: false,
           isMultiSelectQuestion: false,
+          cardinalityRevision: cardRev,
+          targetQuestionNumber: targetQNum,
           isPostHocProjection: false,
           isConceptualTaxonomy: false,
           isSelfContainedDiscreteTurn: false,
@@ -3350,33 +3618,50 @@
         };
       }
 
-      // Multi-soal, multi-pilih, atau fallback revisi / keluhan format
+      // Multi-soal, multi-pilih, atau fallback revisi / ekspansi kardinalitas
       const prevAnswerText = parentQuiz?.previousAnswer || 'Jawaban pada giliran sebelumnya';
       const falsifiedList = Array.isArray(parentQuiz?.falsifiedAnswers) && parentQuiz.falsifiedAnswers.length > 0
         ? parentQuiz.falsifiedAnswers
         : [prevAnswerText];
-      const falsifiedStr = falsifiedList.join('; ');
       const calibratedTemp = 0.16;
       const calibratedTopP = 0.90;
-      const qIndexNote = parentQuestions.length >= 2
-        ? parentQuestions
-            .filter(q => q.indexedOptions.length >= 2)
-            .map(q => `Soal ${q.number}: ${q.indexedOptions.join(' | ')}`)
-            .join(' ; ')
-        : '';
+
+      let qIndexNote = '';
+      if (parentQuestions.length >= 2) {
+        const matchedQs = targetQNum !== null ? parentQuestions.filter(q => q.number === targetQNum) : [];
+        const focusedQs = matchedQs.length > 0 ? matchedQs : parentQuestions;
+        qIndexNote = focusedQs
+          .filter(q => q.indexedOptions.length >= 2)
+          .map(q => `Soal ${q.number}: ${q.indexedOptions.join(' | ')}`)
+          .join(' ; ');
+      } else if (Array.isArray(parentQuiz?.indexedOptions) && parentQuiz.indexedOptions.length >= 2) {
+        qIndexNote = parentQuiz.indexedOptions.join(' | ');
+      }
+
+      let cardinalityConstraintNote = '';
+      if (cardRev && cardRev.mode === 'multi') {
+        cardinalityConstraintNote = `- Kendala Kardinalitas Eksak: ||v||_1 >= 2 (wajib lebih dari 1 opsi benar${targetQNum ? ` pada Soal ${targetQNum}` : ''}). Uji setiap opsi O_i secara independen (v_i ∈ {0,1}, p_i > 0.5), PERTAHANKAN opsi benar yang sudah terpilih sebelumnya bila v_i = 1, dan keluarkan himpunan lengkap S* = {i : v_i = 1} dengan |S*| >= 2.\n`;
+      } else if (cardRev && cardRev.mode === 'exact_k') {
+        cardinalityConstraintNote = `- Kendala Kardinalitas Eksak: ||v||_1 = ${cardRev.minK}${targetQNum ? ` pada Soal ${targetQNum}` : ''}. Pilih tepat ${cardRev.minK} opsi dengan probabilitas kebenaran tertinggi.\n`;
+      } else if (cardRev && cardRev.mode === 'single') {
+        cardinalityConstraintNote = `- Kendala Kardinalitas Eksak: ||v||_1 = 1${targetQNum ? ` pada Soal ${targetQNum}` : ''}. Pilih tepat 1 opsi yang paling benar.\n`;
+      }
 
       const reconstructedUserPrompt = `${raw}\n\n[PROYEKSI REVISI & KOREKSI SOAL]:\n` +
         (parentQuiz?.userText ? `- Soal Asli:\n${parentQuiz.userText.slice(0, 2400)}\n` : '') +
-        (qIndexNote ? `- Pemetaan Opsi Per Soal (mulai dari A di tiap soal): ${qIndexNote}\n` : '') +
-        `- Instruksi Eksak: Terapkan koreksi pengguna ("${raw}") pada soal di atas. Untuk setiap nomor soal, reset huruf pilihan mulai dari A, B, C, D..., pilih seluruh opsi yang benar bila soal mengizinkan lebih dari satu pilihan, dan JANGAN pernah mengulang jawaban ngawur sebelumnya (mis. huruf E..Q yang tidak ada di opsi).`;
+        (qIndexNote ? `- Pemetaan Opsi${targetQNum ? ` Soal ${targetQNum}` : ' Per Soal'} (mulai dari A di tiap soal): ${qIndexNote}\n` : '') +
+        cardinalityConstraintNote +
+        `- Instruksi Eksak: Terapkan koreksi pengguna ("${raw}") pada soal di atas. Untuk setiap nomor soal, reset huruf pilihan mulai dari A, B, C, D..., pilih seluruh opsi yang benar bila soal mengizinkan lebih dari satu pilihan, dan JANGAN pernah mengulang jawaban yang salah atau huruf di luar jumlah opsi.`;
 
-      const calibrationDirective = `[KOREKSI EVALUASI ULANG]: Pengguna mengoreksi jawaban/format sebelumnya ("${raw}"). Evaluasi kembali setiap soal dari riwayat obrolan secara independen (huruf A, B, C, D selalu dimulai ulang di setiap nomor soal; jangan ragu memilih >1 opsi pada soal multi-pilih) dan langsung berikan jawaban yang tepat.`;
+      const calibrationDirective = `[KOREKSI EVALUASI ULANG]: Pengguna mengoreksi jawaban/format sebelumnya ("${raw}").${targetQNum ? ` Fokus utama pada Soal ${targetQNum}.` : ''}${isCardinalityExpansion ? ' Kendala kardinalitas: ||v||_1 >= 2 — uji setiap opsi sebagai Bernoulli independen (p_i > 0.5), pertahankan opsi valid yang sudah terpilih, dan sertakan seluruh opsi yang benar!' : ' Evaluasi kembali setiap soal dari riwayat obrolan secara independen (huruf A, B, C, D selalu dimulai ulang di setiap nomor soal; jangan ragu memilih >1 opsi pada soal multi-pilih) dan langsung berikan jawaban yang tepat.'}`;
 
       return {
         isDiscreteChoice: true,
         isQuizRevision: true,
         isMultiQuestion: parentQuestions.length >= 2,
-        isMultiSelectQuestion: parentMultiMeta.isMultiSelect,
+        isMultiSelectQuestion: parentMultiMeta.isMultiSelect || isCardinalityExpansion,
+        cardinalityRevision: cardRev,
+        targetQuestionNumber: targetQNum,
         isPostHocProjection: false,
         isConceptualTaxonomy: false,
         isSelfContainedDiscreteTurn: false,
@@ -3579,6 +3864,12 @@
     });
     const multiMeta = detectMultiSelectMeta(raw);
     const isMultiSelectQuestion = multiMeta.isMultiSelect || (isMultiQuestion && structuredQuestions.some(q => q.isMultiSelect));
+    const singleCardinality = (!isMultiQuestion && isDiscreteChoice)
+      ? computeOptionCardinalityProfile(raw, extractedOpts)
+      : null;
+    const hasLatentMultiQuestion = isMultiQuestion
+      ? structuredQuestions.some(q => q.isLatentMultiCandidate)
+      : Boolean(singleCardinality && singleCardinality.mode === 'latent_multi_bernoulli');
 
     // Deteksi permintaan format huruf ("abcd") hanya dari prompt AKTIF atau preferensi sesi INI (tanpa bocor lintas-sesi)
     const hasExplicitLetterPrompt = /\b(?:abcd(?:e)?|huruf(?:nya)?\s+(?:saja|aja)|abjad(?:nya)?\s+(?:saja|aja)|format\s+abcd)\b/i.test(raw);
@@ -3592,7 +3883,9 @@
     const errorAversion = computeMathematicalErrorAversion(raw, {
       session: sessionObj,
       optionCount: effectiveK,
-      candidateOptions: extractedOpts
+      candidateOptions: extractedOpts,
+      cardinalityProfile: singleCardinality,
+      hasLatentMultiQuestion
     });
 
     let calibrationDirective = '';
@@ -3601,19 +3894,30 @@
       if (isMultiQuestion) {
         const perQSummary = structuredQuestions
           .filter(q => q.indexedOptions.length >= 2 && q.indexedOptions.length <= 8)
-          .map(q => `Soal ${q.number}${q.isMultiSelect ? ' [Multi-Pilih]' : ''}: ${q.indexedOptions.join(' | ')}`)
+          .map(q => {
+            const modeTag = q.isMultiSelect
+              ? ' [Multi-Pilih ||v||_1 >= 2]'
+              : (q.isLatentMultiCandidate
+                ? ` [Bernoulli Independen — Boleh >1 Opsi Benar, P_multi=${q.latentMultiProb}]`
+                : ' [Eksklusif Tunggal ||v||_1 = 1]');
+            return `Soal ${q.number}${modeTag}: ${q.indexedOptions.join(' | ')}`;
+          })
           .join(' ; ');
         targetSelectionClause =
           'Evaluasi SETIAP nomor soal (1, 2, ...) secara terpisah dan mandiri. ' +
           'WAJIB: Untuk setiap nomor soal, mulai ulang label huruf pilihan dari A, B, C, D, ... secara terpisah (JANGAN melanjutkan huruf dari soal sebelumnya seperti E/F/G/H atau M/N/O/P/Q, dan JANGAN melabeli paragraf bacaan sebagai opsi). ' +
-          (isMultiSelectQuestion
-            ? 'Jika suatu soal mengizinkan memilih semua opsi yang benar atau lebih dari satu jawaban, pilih SEMUA opsi yang memenuhi syarat!'
+          ((isMultiSelectQuestion || hasLatentMultiQuestion)
+            ? 'Untuk soal bertanda [Bernoulli Independen] atau [Multi-Pilih], uji setiap opsi O_i secara independen (v_i ∈ {0,1}, p_i > 0.5) dan pilih SEMUA opsi benar S* = {i : v_i = 1} (boleh lebih dari 1 opsi bila memang benar; 1 opsi hanya jika hanya 1 yang benar). Untuk soal bertanda [Eksklusif Tunggal ||v||_1 = 1], pilih tepat 1 opsi paling akurat.'
             : 'Pilih opsi terbaik untuk setiap nomor soal.') +
           (perQSummary ? ` Pemetaan opsi per soal: ${perQSummary}.` : '');
       } else {
-        targetSelectionClause = isMultiSelectQuestion
-          ? `Soal ini mengizinkan multi-pilihan: pilih SEMUA opsi yang memenuhi syarat (${errorAversion.targetK === 99 ? 'bisa lebih dari 1 opsi' : `tepat ${errorAversion.targetK} opsi`}) secara akurat.`
-          : 'Pilih tepat satu jawaban terbaik yang paling akurat secara konseptual.';
+        if (isMultiSelectQuestion) {
+          targetSelectionClause = `Soal ini mengizinkan multi-pilihan: pilih SEMUA opsi yang memenuhi syarat (${errorAversion.targetK === 99 ? 'bisa lebih dari 1 opsi' : `tepat ${errorAversion.targetK} opsi`}) secara akurat.`;
+        } else if (hasLatentMultiQuestion) {
+          targetSelectionClause = 'Evaluasi setiap opsi secara independen (Bernoulli S* = {i : v_i = 1, p_i > 0.5}): pilih SEMUA opsi yang benar dan saling kompatibel tanpa memaksa hanya 1 jawaban (pilih 1 hanya bila memang hanya 1 yang benar).';
+        } else {
+          targetSelectionClause = 'Opsi saling meniadakan (||v||_1 = 1): pilih tepat satu jawaban terbaik yang paling akurat secara konseptual.';
+        }
       }
       const indexMapClause = (!isMultiQuestion && indexedOpts.length >= 2)
         ? ` Pemetaan indeks opsi: ${indexedOpts.join(' | ')}.`
@@ -3634,6 +3938,8 @@
       structuredQuestions,
       isPostHocProjection: false,
       isMultiSelectQuestion,
+      cardinalityProfile: singleCardinality,
+      hasLatentMultiQuestion,
       preferLetterOnly: hasSessionLetterPreference,
       candidateOptions: extractedOpts,
       indexedOptions: indexedOpts,
@@ -4902,9 +5208,11 @@
     computePersonaResonanceVector,
     sanitizeModelPersonaDrift,
     stripInjectedSystemTagsFromUserText,
+    detectCardinalityRevisionCue,
     isRevisionQuery,
     isPostHocProjectionQuery,
     detectMultiSelectMeta,
+    computeOptionCardinalityProfile,
     extractStructuredQuizQuestions,
     extractCandidateOptionsFromTextBlock,
     identifyChosenOptionsInAssistantTurn,

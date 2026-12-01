@@ -468,7 +468,9 @@ function scheduleEdgeTunnelSync(url) {
 
 function runGit(args) {
   return new Promise((resolve) => {
-    execFile('git', args, { cwd: __dirname, windowsHide: true, timeout: 60000 }, (err, stdout, stderr) => {
+    const safeRepoDir = __dirname.replace(/\\/g, '/');
+    const fullArgs = ['-c', `safe.directory=${safeRepoDir}`, ...(Array.isArray(args) ? args : [])];
+    execFile('git', fullArgs, { cwd: __dirname, windowsHide: true, timeout: 60000 }, (err, stdout, stderr) => {
       resolve({ ok: !err, stdout: String(stdout || ''), stderr: String(stderr || (err && err.message) || '') });
     });
   });
@@ -478,6 +480,8 @@ async function syncTunnelUrlToEdge(url) {
   if (edgeTunnelSyncInFlight) { scheduleEdgeTunnelSync(url); return; }
   edgeTunnelSyncInFlight = true;
   try {
+    const gitAuthorName = process.env.GIT_AUTHOR_NAME || 'Zozi0999';
+    const gitAuthorEmail = process.env.GIT_AUTHOR_EMAIL || 'kaumpenghilangsadteman@gmail.com';
     const changedFiles = [];
     for (const target of EDGE_TUNNEL_SYNC_TARGETS) {
       const abs = path.join(__dirname, target.file);
@@ -492,10 +496,29 @@ async function syncTunnelUrlToEdge(url) {
     }
     if (changedFiles.length === 0) {
       if (fs.existsSync(path.join(__dirname, '.git'))) {
-        // Jika berkas sudah tertulis namun push sebelumnya sempat gagal, coba dorong ulang ke origin
+        // Jika berkas tunnel sudah ter-stage dari commit gagal sebelumnya, selesaikan commit terlebih dahulu
+        const stagedCheck = await runGit(['diff', '--cached', '--name-only']);
+        const targetFileSet = new Set([
+          ...EDGE_TUNNEL_SYNC_TARGETS.map(t => t.file.split(path.sep).join('/')),
+          'index.html',
+          'public/index.html'
+        ]);
+        const stagedTunnelFiles = stagedCheck.ok
+          ? stagedCheck.stdout.split(/\r?\n/).map(s => s.trim()).filter(f => targetFileSet.has(f))
+          : [];
+        if (stagedTunnelFiles.length > 0) {
+          const retryCommit = await runGit([
+            '-c', `user.name=${gitAuthorName}`,
+            '-c', `user.email=${gitAuthorEmail}`,
+            'commit', '-m', `chore(tunnel): auto-sync active tunnel ${url}`, '--', ...stagedTunnelFiles
+          ]);
+          if (!retryCommit.ok) return console.warn('[Edge Tunnel Sync] git commit staged gagal:', retryCommit.stderr.trim());
+        }
         const retryPush = await runGit(['push', 'origin', 'HEAD']);
         if (retryPush.ok) {
           edgeTunnelLastSyncedUrl = url;
+        } else {
+          console.warn('[Edge Tunnel Sync] git push retry gagal:', retryPush.stderr.trim());
         }
       } else {
         edgeTunnelLastSyncedUrl = url;
@@ -526,7 +549,11 @@ async function syncTunnelUrlToEdge(url) {
     }
     const add = await runGit(['add', '--', ...changedFiles]);
     if (!add.ok) return console.warn('[Edge Tunnel Sync] git add gagal:', add.stderr.trim());
-    const commit = await runGit(['commit', '-m', `chore(tunnel): auto-sync active tunnel ${url}`, '--', ...changedFiles]);
+    const commit = await runGit([
+      '-c', `user.name=${gitAuthorName}`,
+      '-c', `user.email=${gitAuthorEmail}`,
+      'commit', '-m', `chore(tunnel): auto-sync active tunnel ${url}`, '--', ...changedFiles
+    ]);
     if (!commit.ok) return console.warn('[Edge Tunnel Sync] git commit gagal:', commit.stderr.trim());
     const push = await runGit(['push', 'origin', 'HEAD']);
     if (!push.ok) return console.warn('[Edge Tunnel Sync] git push gagal:', push.stderr.trim());
@@ -4795,7 +4822,12 @@ function applyServerSideDecisionCalibration(body, provider = 'ollama', authentic
     serializedAll.includes('[KOREKSI BAYESIAN') ||
     serializedAll.includes('[KALIBRASI KEPUTUSAN BAYESIAN') ||
     serializedAll.includes('[PROYEKSI RUANG KEADAAN REVISI') ||
-    serializedAll.includes('[PROYEKSI OPERATOR ANAPHORA');
+    serializedAll.includes('[PROYEKSI OPERATOR ANAPHORA') ||
+    serializedAll.includes('[DISIPLIN VERIFIKASI JAWABAN]') ||
+    serializedAll.includes('[KALIBRASI EVALUASI SOAL') ||
+    serializedAll.includes('[KOREKSI EVALUASI ULANG]') ||
+    serializedAll.includes('[PROYEKSI REVISI & KOREKSI SOAL]') ||
+    serializedAll.includes('[PROYEKSI FORMAT HURUF MULTI-SOAL]');
   if (!hasV680Protocol && calib.calibrationDirective) {
     for (const m of body.messages) {
       if (m && typeof m.content === 'string' && m.content.includes('[KALIBRASI ')) {

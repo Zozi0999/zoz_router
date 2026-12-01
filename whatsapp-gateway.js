@@ -112,6 +112,7 @@ class WhatsAppGateway {
     this.avatarsDir = path.join(this.baseDir, 'avatars');
     this._profileSyncInFlight = null;
     this.inFlightDownloads = new Map();
+    this._failedMediaCooldown = new Map();
     this._reconnectAttempts = 0;
     this._lastLogoutAt = 0;
     this.createdAt = Date.now();
@@ -460,6 +461,12 @@ class WhatsAppGateway {
     if (!isMedia) return null;
 
     const dedupKey = String(messageItem?.id || msg.key?.id || '');
+    if (dedupKey && this._failedMediaCooldown && this._failedMediaCooldown.has(dedupKey)) {
+      const cooldown = this._failedMediaCooldown.get(dedupKey);
+      if (cooldown && (cooldown.permanent || Date.now() < cooldown.nextRetryAt)) {
+        return null;
+      }
+    }
     if (dedupKey && this.inFlightDownloads && this.inFlightDownloads.has(dedupKey)) {
       return this.inFlightDownloads.get(dedupKey);
     }
@@ -513,11 +520,31 @@ class WhatsAppGateway {
           messageItem.media.thumbnail = messageItem.media.url;
         }
 
+        if (dedupKey && this._failedMediaCooldown) {
+          this._failedMediaCooldown.delete(dedupKey);
+        }
         this.savePersistedData();
         return messageItem.media.url;
       }
     } catch (downloadErr) {
-      console.warn(`[WA-Gateway] Gagal mengunduh media pesan ${messageItem?.id}:`, downloadErr.message);
+      const errMsg = String(downloadErr && downloadErr.message || downloadErr || '');
+      const prev = (dedupKey && this._failedMediaCooldown) ? this._failedMediaCooldown.get(dedupKey) : null;
+      const attempts = (prev?.attempts || 0) + 1;
+      const isExpiredStream = /Failed to fetch stream|403|404|410|empty media|ENOTFOUND|ECONNRESET|socket hang up/i.test(errMsg);
+      if (dedupKey && this._failedMediaCooldown) {
+        if (this._failedMediaCooldown.size >= 5000) {
+          const oldestKey = this._failedMediaCooldown.keys().next().value;
+          if (oldestKey !== undefined) this._failedMediaCooldown.delete(oldestKey);
+        }
+        this._failedMediaCooldown.set(dedupKey, {
+          attempts,
+          nextRetryAt: Date.now() + ((isExpiredStream || attempts >= 2) ? (24 * 60 * 60 * 1000) : (60 * 1000)),
+          permanent: /Failed to fetch stream/i.test(errMsg)
+        });
+      }
+      if (attempts === 1) {
+        console.warn(`[WA-Gateway] Gagal mengunduh media pesan ${messageItem?.id}:`, errMsg);
+      }
     }
     return null;
     })();
@@ -1800,17 +1827,22 @@ class WhatsAppGateway {
           }
           const statusCode = (lastDisconnect?.error)?.output?.statusCode;
           const isStreamRestart = statusCode === 515;
+          const isRejectedHandshake = statusCode === 405;
           const isTerminalDisconnect = statusCode === DisconnectReason.loggedOut ||
                                        statusCode === DisconnectReason.connectionReplaced ||
                                        statusCode === DisconnectReason.multideviceMismatch ||
                                        statusCode === 440 ||
                                        statusCode === 411 ||
                                        statusCode === 403;
-          const shouldReconnect = !isTerminalDisconnect && !this.isExplicitDisconnect && (this._reconnectAttempts || 0) < 12;
+          const maxAttempts = isRejectedHandshake ? 3 : 12;
+          const shouldReconnect = !isTerminalDisconnect && !this.isExplicitDisconnect && (this._reconnectAttempts || 0) < maxAttempts;
 
           this.status.connected = false;
           this.status.lastDisconnectReason = statusCode;
           this.status.updatedAt = Date.now();
+          if (isRejectedHandshake && !shouldReconnect) {
+            this.status.lastError = 'WhatsApp menolak koneksi (Code 405). Silakan tautkan ulang QR/Pairing.';
+          }
 
           if (isStreamRestart) {
             this.isStreamRestarting = true;
@@ -1858,6 +1890,7 @@ class WhatsAppGateway {
             if (this.groupMetadataCache) this.groupMetadataCache.clear();
             if (this.lidCache) this.lidCache.clear();
             if (this._groupMetaCooldown) this._groupMetaCooldown.clear();
+            if (this._failedMediaCooldown) this._failedMediaCooldown.clear();
             this.clearCachedAvatars();
             try { if (fs.existsSync(this.contactsFile)) fs.unlinkSync(this.contactsFile); } catch (_) {}
             try { if (fs.existsSync(this.messagesFile)) fs.unlinkSync(this.messagesFile); } catch (_) {}
@@ -1871,7 +1904,7 @@ class WhatsAppGateway {
           if (shouldReconnect) {
             if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
             const attemptIdx = isStreamRestart ? 0 : (this._reconnectAttempts = (this._reconnectAttempts || 0) + 1);
-            const baseDelay = statusCode === 408 ? 3500 : 800;
+            const baseDelay = isRejectedHandshake ? 10000 : (statusCode === 408 ? 3500 : 800);
             const delayMs = isStreamRestart ? 250 : Math.min(Math.round(baseDelay * Math.pow(1.8, Math.max(0, attemptIdx - 1))), 60000);
             this.reconnectTimer = setTimeout(() => {
               this.connect(false, isStreamRestart).catch(() => {});
@@ -3381,11 +3414,14 @@ class WhatsAppGateway {
             }
           }
         }
-        if (m.media && !m.media.url && this.rawMessages && this.rawMessages.has(m.id)) {
-          const rawMsg = this.rawMessages.get(m.id);
-          this.downloadAndSaveMedia(rawMsg, m).then(url => {
-            if (url) this.broadcast('media_ready', { jid: targetJid, msgId: m.id, media: m.media });
-          }).catch(() => {});
+        if (m.media && !m.media.url && this.status.connected && !this.isExplicitDisconnect && this.rawMessages && this.rawMessages.has(m.id)) {
+          const mediaCooldown = this._failedMediaCooldown ? this._failedMediaCooldown.get(m.id) : null;
+          if (!mediaCooldown || (!mediaCooldown.permanent && Date.now() >= mediaCooldown.nextRetryAt)) {
+            const rawMsg = this.rawMessages.get(m.id);
+            this.downloadAndSaveMedia(rawMsg, m).then(url => {
+              if (url) this.broadcast('media_ready', { jid: targetJid, msgId: m.id, media: m.media });
+            }).catch(() => {});
+          }
         }
       }
       const hasFile = Boolean(

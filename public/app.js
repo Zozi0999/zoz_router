@@ -137,7 +137,7 @@
   );
 
   const VERCEL_BACKEND_GATEWAY = 'https://zoz-router.vercel.app';
-  const ACTIVE_CLOUDFLARE_TUNNEL = 'https://spokesman-million-guru-flu.trycloudflare.com';
+  const ACTIVE_CLOUDFLARE_TUNNEL = 'https://buyer-gcc-bond-switching.trycloudflare.com';
 
   function isValidTunnelUrl(url) {
     if (!url || typeof url !== 'string') return false;
@@ -164,7 +164,7 @@
       const saved = localStorage.getItem('zoz_last_tunnel_url') || localStorage.getItem('zoz_wa_api_url') || '';
       if (isValidTunnelUrl(ACTIVE_CLOUDFLARE_TUNNEL)) {
         const cleanConst = ACTIVE_CLOUDFLARE_TUNNEL.replace(/\/+$/, '');
-        if (!isValidTunnelUrl(saved)) {
+        if (saved !== cleanConst) {
           try {
             localStorage.setItem('zoz_last_tunnel_url', cleanConst);
             localStorage.setItem('zoz_wa_api_url', cleanConst);
@@ -199,6 +199,7 @@
     if (!cleanPath || typeof cleanPath !== 'string') return false;
     return cleanPath.startsWith('/api/terminal') ||
            cleanPath.startsWith('/api/wa/') ||
+           cleanPath.startsWith('/api/z21/') ||
            cleanPath.startsWith('/api/daemon/') ||
            cleanPath.startsWith('/api/tunnel/') ||
            cleanPath.startsWith('/api/workspace/') ||
@@ -80544,7 +80545,7 @@ Aturan:
     statusPollTimer: null,
     keepAliveTimer: null,
     apiBaseUrl: '',
-    activeTunnelUrl: 'https://spokesman-million-guru-flu.trycloudflare.com',
+    activeTunnelUrl: 'https://buyer-gcc-bond-switching.trycloudflare.com',
     lastValidQr: null,
     lastValidQrTime: 0,
     isFetchingStatus: false,

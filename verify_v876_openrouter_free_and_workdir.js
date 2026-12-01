@@ -425,18 +425,20 @@ async function runWorkDirApiAndChromeUiTests() {
     // Wait for #btnZ21PickWorkDir and app ready
     let ready = false;
     for (let i = 0; i < 40; i++) {
-      ready = await evalJs('Boolean(document.getElementById("btnZ21PickWorkDir") && typeof window.zozDebug === "undefined" ? document.getElementById("z21WorkDirBtnLabel") : true)');
-      const hasFn = await evalJs('Boolean(document.getElementById("btnZ21PickWorkDir") && document.getElementById("modalZ21WorkDirPicker"))');
+      const hasFn = await evalJs('Boolean(document.readyState === "complete" && document.getElementById("btnZ21PickWorkDir") && document.getElementById("modalZ21WorkDirPicker"))');
       if (hasFn) { ready = true; break; }
-      await new Promise(r => setTimeout(r, 200));
+      await new Promise(r => setTimeout(r, 250));
     }
     assert.strictEqual(ready, true, 'ZOZ Router composer button #btnZ21PickWorkDir must be mounted');
 
-    // Click #btnZ21PickWorkDir
-    await evalJs('document.getElementById("btnZ21PickWorkDir").click()');
-    await new Promise(r => setTimeout(r, 500));
-
-    const modalShown = await evalJs('document.getElementById("modalZ21WorkDirPicker").classList.contains("show")');
+    // Click #btnZ21PickWorkDir (poll briefly in case defer app.js just finished binding handlers)
+    let modalShown = false;
+    for (let i = 0; i < 10; i++) {
+      await evalJs('document.getElementById("btnZ21PickWorkDir").click()');
+      await new Promise(r => setTimeout(r, 250));
+      modalShown = await evalJs('document.getElementById("modalZ21WorkDirPicker").classList.contains("show")');
+      if (modalShown) break;
+    }
     assert.strictEqual(modalShown, true, 'Modal #modalZ21WorkDirPicker must open after clicking #btnZ21PickWorkDir');
 
     // Fill custom tempWorkDir in #inputZ21WorkDirPath and click #btnZ21ApplyWorkDir
@@ -491,8 +493,12 @@ async function runWorkDirApiAndChromeUiTests() {
 
     // Reload page and confirm selected folder label persists
     await cdpCall('Page.reload', { ignoreCache: true });
-    await new Promise(r => setTimeout(r, 1200));
-    const persistedLabel = await evalJs('document.getElementById("z21WorkDirBtnLabel")?.textContent || ""');
+    let persistedLabel = '';
+    for (let i = 0; i < 30; i++) {
+      await new Promise(r => setTimeout(r, 250));
+      persistedLabel = await evalJs('document.getElementById("z21WorkDirBtnLabel")?.textContent || ""');
+      if (persistedLabel === 'proj_v876_test') break;
+    }
     assert.strictEqual(persistedLabel, 'proj_v876_test', `Selected folder must persist across reload, got: ${persistedLabel}`);
 
     console.log('[Test 2] PASSED: WorkDir Picker API + Chrome UI + Mode Z21 projectCwd + reload persistence.');
